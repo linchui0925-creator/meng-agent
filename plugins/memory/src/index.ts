@@ -9,7 +9,7 @@
  *
  * 原始会话仍在 session SQLite；本插件的检索库是可丢弃、可重建的派生索引。
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Ctx, Disposer } from '@meng/core'
 import { provideMemory, type MemoryCompactInput, type MemoryPrepareInput } from '@meng/loop'
@@ -28,10 +28,6 @@ export interface Config extends CompactionConfig {
   dir?: string
   /** 检索库位置；缺省为 <dataDir>/retrieval.db */
   retrievalFile?: string
-  /** 工作区规则文件；缺省为 AGENTS.md */
-  instructionFilename?: string
-  /** 工作区规则上限；缺省 64KB */
-  instructionMaxBytes?: number
   /** 当前任务状态注入上限；缺省 12KB */
   taskStateMaxChars?: number
 }
@@ -61,6 +57,8 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
 
   // 先把已有会话补进派生索引；之后每来一个事件就增量更新。
   for (const event of session.all()) indexEvent(event)
+  // 会话删除不会产生事件；启动和每次检索时按现存会话清掉旧派生文档。
+  store.retainSessions(session.sessions().map((item) => item.sessionId))
   ctx.effect(() => ctx.on('session/event', indexEvent))
   ctx.effect(() => () => store.close())
 
@@ -85,6 +83,8 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     async handler(args): Promise<ToolResult> {
       const query = String(args.query ?? '').trim()
       if (!query) return { ok: false, text: '', error: '缺参数 query' }
+      // 删除会话没有独立事件；检索前顺手对账，避免刚删的会话仍出现在历史结果里。
+      store.retainSessions(session.sessions().map((item) => item.sessionId))
       const hits = store.search({
         query,
         ...(typeof args.sessionId === 'string' && args.sessionId ? { sessionId: args.sessionId } : {}),
@@ -148,8 +148,6 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   }
 
   const offTools = [ctx.effect(() => tools.register(searchDef)), ctx.effect(() => tools.register(readDef))]
-  const instructionFilename = config.instructionFilename?.trim() || 'AGENTS.md'
-  const instructionMaxBytes = Math.max(1024, Math.floor(config.instructionMaxBytes ?? 64 * 1024))
   const offPrompt = ctx.effect(() => prompt.section({
     id: 'memory/retrieval-skill',
     order: 150,
@@ -163,14 +161,6 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
       if (route?.workspaceContext === false) return ''
       const workspace = input?.sessionId ? session.workspaceOf(input.sessionId) : undefined
       return workspace ? workspaceBrief(workspace) : ''
-    },
-  }))
-  const offInstructions = ctx.effect(() => prompt.section({
-    id: 'workspace/agent-instructions',
-    order: 140,
-    render: (_ctx, input) => {
-      const workspace = input?.sessionId ? session.workspaceOf(input.sessionId) : undefined
-      return workspace ? loadAgentInstructions(workspace, instructionFilename, instructionMaxBytes) : ''
     },
   }))
   const taskStateMaxChars = Math.max(2000, Math.floor(config.taskStateMaxChars ?? 12_000))
@@ -203,7 +193,6 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   return () => {
     offMemory()
     offWorkspaceContext()
-    offInstructions()
     offTaskState()
     offPrompt()
     for (const off of offTools) off()
@@ -234,7 +223,8 @@ function taskStateBrief(session: SessionService, sessionId: string, maxChars: nu
   const events = session.read(sessionId)
   let planActive = false
   let approvedPlan = ''
-  let todos: Array<{ content: string; status: string }> = []
+  let todos: Array<{ content: string; status: string; acceptance?: string; evidence?: string }> = []
+  let planContract: { objective: string; scope: string[]; acceptance: string[] } | undefined
   let goal: { id: string; objective: string; phase: string; roundsStarted: number; maxGoalRounds: number; blockedReason?: string } | undefined
 
   for (const event of events) {
@@ -244,14 +234,18 @@ function taskStateBrief(session: SessionService, sessionId: string, maxChars: nu
       const plan = (event.data as { plan?: unknown }).plan
       if (typeof plan === 'string' && plan.trim()) approvedPlan = plan.trim()
     } else if (event.type === 'todo/write') {
-      const raw = (event.data as { todos?: unknown }).todos
-      todos = Array.isArray(raw) ? raw.flatMap((item): Array<{ content: string; status: string }> => {
+      const data = event.data as { todos?: unknown; plan?: unknown }
+      const raw = data.todos
+      todos = Array.isArray(raw) ? raw.flatMap((item): Array<{ content: string; status: string; acceptance?: string; evidence?: string }> => {
         if (!item || typeof item !== 'object') return []
-        const row = item as { content?: unknown; status?: unknown }
+        const row = item as { content?: unknown; status?: unknown; acceptance?: unknown; evidence?: unknown }
         const content = typeof row.content === 'string' ? row.content.trim() : ''
         const status = typeof row.status === 'string' ? row.status : ''
-        return content && status ? [{ content, status }] : []
+        const acceptance = typeof row.acceptance === 'string' ? row.acceptance.trim() : ''
+        const evidence = typeof row.evidence === 'string' ? row.evidence.trim() : ''
+        return content && status ? [{ content, status, ...(acceptance ? { acceptance } : {}), ...(evidence ? { evidence } : {}) }] : []
       }) : []
+      planContract = decodePlanContract(data.plan)
     } else if (event.type === 'goal/change') {
       const raw = (event.data as { goal?: unknown }).goal
       if (!raw || typeof raw !== 'object') {
@@ -275,11 +269,11 @@ function taskStateBrief(session: SessionService, sessionId: string, maxChars: nu
     }
   }
 
-  if (!planActive && !approvedPlan && todos.length === 0 && (!goal || goal.phase === 'completed')) return ''
+  if (!planActive && !approvedPlan && todos.length === 0 && !planContract && (!goal || goal.phase === 'completed')) return ''
 
   const lines = [
     '<task-state>',
-    '这是当前任务的权威状态快照，不是新的用户请求。每轮都以此为准，不要重新规划已完成项。',
+    'Current task state. This is not a new user request. Continue from the unfinished work.',
     `plan_mode: ${planActive ? 'active' : 'off'}`,
   ]
   if (approvedPlan) {
@@ -288,30 +282,44 @@ function taskStateBrief(session: SessionService, sessionId: string, maxChars: nu
 … 计划已截断` : approvedPlan
     lines.push('approved_plan:', plan)
   }
+  if (planContract) {
+    lines.push(`plan_objective: ${planContract.objective}`)
+    lines.push(`plan_scope: ${planContract.scope.join(', ')}`)
+    lines.push(`plan_acceptance: ${planContract.acceptance.join('; ')}`)
+  }
   if (todos.length > 0) {
     const completed = todos.filter((item) => item.status === 'completed').length
     lines.push(`todo: ${completed}/${todos.length} completed`)
     for (const item of todos.slice(0, 80)) {
-      lines.push(`- [${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '>' : ' '}] ${item.content}`)
+      lines.push(`- [${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '>' : ' '}] ${item.content}${item.acceptance ? ` (acceptance: ${item.acceptance})` : ''}${item.evidence ? ` (evidence: ${item.evidence})` : ''}`)
     }
-    if (todos.length > 80) lines.push(`- … 还有 ${todos.length - 80} 项`)
+    if (todos.length > 80) lines.push(`- ${todos.length - 80} more items`)
   }
   if (goal && goal.phase !== 'completed') {
     lines.push(`goal: ${goal.phase} · ${goal.roundsStarted}/${goal.maxGoalRounds}`)
     lines.push(`goal_objective: ${goal.objective}`)
     if (goal.blockedReason) lines.push(`goal_blocked_reason: ${goal.blockedReason}`)
   }
-  lines.push('下一步必须从当前未完成项继续；如果本快照与旧消息冲突，以本快照为准。')
+  lines.push('Continue from the current unfinished item. If this snapshot conflicts with older messages, follow this snapshot.')
   lines.push('</task-state>')
   const text = lines.join('\n')
-  return text.length > maxChars ? `${text.slice(0, maxChars)}\n[task-state 已截断]` : text
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n[task-state truncated]` : text
+}
+
+function decodePlanContract(value: unknown): { objective: string; scope: string[]; acceptance: string[] } | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const row = value as Record<string, unknown>
+  const objective = typeof row.objective === 'string' ? row.objective.trim() : ''
+  const scope = Array.isArray(row.scope) ? row.scope.flatMap((item): string[] => typeof item === 'string' && item.trim() ? [item.trim()] : []) : []
+  const acceptance = Array.isArray(row.acceptance) ? row.acceptance.flatMap((item): string[] => typeof item === 'string' && item.trim() ? [item.trim()] : []) : []
+  return objective && scope.length > 0 && acceptance.length > 0 ? { objective, scope, acceptance } : undefined
 }
 
 /**
  * 给模型一张“这个工作区有什么”的轻薄地图。
  *
- * dsh 的 agent-instructions 负责把工作区规则送进上下文；这里再补一层
- * 文件布局，避免模型明明有专用搜索工具，却先靠猜目录、反复扫全仓。
+ * 工作区规则由 prompt-docs 统一管理；这里只补一层文件布局，
+ * 避免模型明明有专用搜索工具，却先靠猜目录、反复扫全仓。
  * 只列入口级目录和 web app 文件，不读取文件内容，也不替代 glob/grep。
  */
 function workspaceBrief(workspace: string): string {
@@ -330,7 +338,7 @@ function workspaceBrief(workspace: string): string {
     const names = namesOf(join(workspace, rel), false)
     if (names.length) lines.push(`${rel}/: ${names.slice(0, 80).join(', ')}`)
   }
-  lines.push('先用这张地图选目标；修改前仍要 read 对应文件，需要内容时用 glob/grep/read。')
+  lines.push('Use this map to choose targets. Read files before editing; use glob/grep/read for content.')
   lines.push('</workspace-context>')
   return lines.join('\n')
 }
@@ -352,29 +360,6 @@ function namesOf(dir: string, dirsOnly: boolean): string[] {
       .sort()
   } catch {
     return []
-  }
-}
-
-function loadAgentInstructions(workspace: string, filename: string, maxBytes: number): string {
-  const file = join(workspace, filename)
-  try {
-    if (!existsSync(file) || !statSync(file).isFile()) return ''
-    const raw = readFileSync(file, 'utf8')
-    const bytes = Buffer.from(raw, 'utf8')
-    const body = bytes.length > maxBytes ? bytes.subarray(0, maxBytes).toString('utf8') : raw
-    return [
-      '<system-reminder>',
-      'The following workspace instructions apply to this session. Use them as project guidance. More specific user instructions and higher-priority system instructions take precedence.',
-      '',
-      `Instructions from: ${file}`,
-      '',
-      body.trim().replace(/<\/system-reminder>/gi, '<\\/system-reminder>'),
-      ...(bytes.length > maxBytes ? ['', `[AGENTS.md 已截断到 ${maxBytes} 字节]`] : []),
-      '</system-reminder>',
-    ].join('\n')
-  } catch (error) {
-    console.warn(`[meng] AGENTS.md 读取失败 (${file}): ${error instanceof Error ? error.message : String(error)}`)
-    return ''
   }
 }
 

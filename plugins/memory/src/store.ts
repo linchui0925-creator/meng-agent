@@ -24,6 +24,8 @@ export interface MemoryHit extends MemoryDoc {
 
 export interface MemoryStore {
   index(doc: MemoryDoc): void
+  /** 删除不属于现存会话的派生文档，返回清理数量。 */
+  retainSessions(sessionIds: Iterable<string>): number
   search(input: { query: string; sessionId?: string; kinds?: readonly string[]; limit?: number }): MemoryHit[]
   close(): void
 }
@@ -48,6 +50,9 @@ export function createMemoryStore(file: string): MemoryStore {
       record_id text
     );
     create index if not exists idx_memory_docs_session on memory_docs(session_id, seq);
+    create temp table if not exists memory_live_sessions (
+      session_id text primary key
+    );
     create virtual table if not exists memory_docs_fts using fts5(
       text,
       content='memory_docs',
@@ -78,13 +83,25 @@ export function createMemoryStore(file: string): MemoryStore {
       at=excluded.at,
       record_id=excluded.record_id
   `)
+  const remove = db.prepare('delete from memory_docs where doc_key = ?')
+  const insertLiveSession = db.prepare('insert or ignore into memory_live_sessions (session_id) values (?)')
+  const removeOrphans = db.prepare(`
+    delete from memory_docs
+    where session_id not in (select session_id from memory_live_sessions)
+  `)
   let closed = false
 
   return {
     index(doc) {
-      if (closed || doc.text.trim() === '') return
+      if (closed) return
+      const docKey = `${doc.sessionId}:${doc.seq}:${doc.kind}`
+      // 同一个事件从有内容变成空内容时，必须删掉旧文档；直接 return 会留下可搜到的孤儿索引。
+      if (doc.text.trim() === '') {
+        remove.run(docKey)
+        return
+      }
       upsert.run(
-        `${doc.sessionId}:${doc.seq}:${doc.kind}`,
+        docKey,
         doc.sessionId,
         doc.seq,
         doc.kind,
@@ -95,10 +112,31 @@ export function createMemoryStore(file: string): MemoryStore {
       )
     },
 
+    retainSessions(sessionIds) {
+      if (closed) return 0
+      const ids = [...new Set(sessionIds)].filter(Boolean)
+      db.exec('begin immediate')
+      try {
+        db.exec('delete from memory_live_sessions')
+        for (const id of ids) insertLiveSession.run(id)
+        const changed = Number(removeOrphans.run().changes)
+        db.exec('commit')
+        return changed
+      } catch (error) {
+        db.exec('rollback')
+        throw error
+      }
+    },
+
     search(input) {
       if (closed) return []
       const q = input.query.replace(/\s+/g, ' ').trim()
       if (!q) return []
+      // 用户给关键词加引号只是强调，不是 FTS 语法。去掉引号后再做短语检索，
+      // 否则 `"hello"` 会被拼成 `"""hello"""`，结果恒为空。
+      const searchable = q.replace(/["“”]/g, ' ').replace(/\s+/g, ' ').trim()
+      if (!searchable) return []
+      const quoted = searchable !== q
       const limit = Math.max(1, Math.min(50, Math.floor(input.limit ?? 8)))
       const filters: string[] = []
       const params: Array<string | number> = []
@@ -114,17 +152,22 @@ export function createMemoryStore(file: string): MemoryStore {
       const where = filters.length > 0 ? ` and ${filters.join(' and ')}` : ''
       // trigram 的 MATCH 对 1–2 个字符没有有效匹配；短查询走字面子串，
       // 避免用户在中文里搜“压缩”时得到空结果。
-      if ([...q].length < 3) {
+      if ([...searchable].length < 3) {
         const rows = db.prepare(`
           select d.session_id, d.seq, d.kind, d.title, d.text, d.at, d.record_id
           from memory_docs d
           where instr(d.text, ?) > 0${where}
           order by d.at desc, d.seq desc
           limit ?
-        `).all(q, ...params, limit) as Record<string, unknown>[]
+        `).all(searchable, ...params, limit) as Record<string, unknown>[]
         return rows.map(rowOf)
       }
-      const match = `"${q.replaceAll('"', '""')}"`
+      const terms = searchable.split(' ').filter(Boolean)
+      // 引号内可能有多段文字，而原文可能还夹着标点或引号；用 AND 连接各段，
+      // 比要求整段字符连续更容易命中用户真正想找的内容。
+      const match = quoted && terms.length > 1
+        ? terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' AND ')
+        : `"${searchable.replaceAll('"', '""')}"`
       const rows = db.prepare(`
         select d.session_id, d.seq, d.kind, d.title, d.text, d.at, d.record_id,
                snippet(memory_docs_fts, 0, '[', ']', '…', 18) as snippet,
