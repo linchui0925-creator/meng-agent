@@ -1,15 +1,19 @@
 {
   "name": "@meng/app-desktop",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "type": "module",
   "description": "桌面端外壳 (Electron)。主进程就是 Node —— 插件宿主本体直接跑在里面, 零桥接。",
   "scripts": {
     "build:main": "vite build",
     "dev": "pnpm --dir ../web build && pnpm build:main && electron .",
-    "build": "pnpm build:main && electron-builder"
+    "build": "pnpm build:assets && electron-builder",
+    "build:assets": "pnpm --dir ../web build && pnpm build:main",
+    "build:mac": "pnpm build:assets && electron-builder --mac zip --arm64",
+    "build:win": "pnpm build:assets && electron-builder --win zip nsis --x64"
   },
   "dependencies": {
+    "@earendil-works/pi-ai": "0.82.1",
     "@meng/core": "workspace:*",
     "@meng/fs": "workspace:*",
     "@meng/kernel": "workspace:*",
@@ -50,11 +54,11 @@
     "@meng/web": "workspace:*",
     "@meng/workspaces": "workspace:*",
     "tsx": "^4.23.15",
-    "@earendil-works/pi-ai": "0.82.1",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@esbuild/win32-x64": "0.28.2",
     "electron": "^38.0.0",
     "electron-builder": "^26.0.0",
     "vite": "^8.0.0"
@@ -87,7 +91,10 @@
       "category": "public.app-category.developer-tools"
     },
     "win": {
-      "target": "nsis"
+      "target": [
+        "nsis",
+        "zip"
+      ]
     },
     "linux": {
       "target": "AppImage"

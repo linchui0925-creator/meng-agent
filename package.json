@@ -17,7 +17,8 @@
     "build:plugins": "cd apps/web && ./node_modules/.bin/vite build --config vite.plugin.config.ts",
     "desktop:dev": "pnpm --dir apps/desktop dev",
     "desktop:build": "pnpm --dir apps/desktop build",
-    "mobile:sync": "pnpm --dir apps/mobile sync"
+    "mobile:sync": "pnpm --dir apps/mobile sync",
+    "desktop:local-update": "node apps/desktop/scripts/local-update.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
