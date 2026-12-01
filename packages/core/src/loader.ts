@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { parse } from 'yaml'
 
 import { type Ctx, type Disposer } from './context.ts'
@@ -94,7 +95,7 @@ export async function loadPatches(ctx: Ctx, graph: StatusGraph, files: string[])
       let mod: PluginModule
       const specifier = toSpecifier(row.name, file)
       try {
-        mod = (await import(specifier)) as PluginModule
+        mod = (await import(moduleImportUrl(specifier))) as PluginModule
       } catch (err) {
         graph.failed(row.id, `import 失败: ${errorText(err)}`)
         continue
@@ -198,6 +199,36 @@ async function readRows(file: string): Promise<PatchRow[]> {
     else rows.push(entry)
   }
   return rows
+}
+
+/**
+ * 把本地绝对路径转成 ESM 可导入的 file:// URL。
+ *
+ * Electron 的 ESM 导入器不接受裸 Windows 路径 `C:\...`，会把它当成未知协议；
+ * Windows 插件入口、健康检查和外部适配器都必须经过这里。裸包名和 node: 保持原样。
+ */
+export function moduleImportUrl(specifier: string): string {
+  const value = specifier.trim()
+  if (!value) return value
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return value
+  if (/^[a-z]:[\\/]/i.test(value) || value.startsWith('\\\\')) {
+    return windowsPathToFileUrl(value)
+  }
+  if (isAbsolute(value)) return pathToFileURL(value).href
+  return value
+}
+
+function windowsPathToFileUrl(value: string): string {
+  const normalized = value.replace(/\\/g, '/')
+  const url = new URL('file:///')
+  if (normalized.startsWith('//')) {
+    const [host, ...parts] = normalized.slice(2).split('/')
+    url.hostname = host ?? ''
+    url.pathname = `/${parts.join('/')}`
+  } else {
+    url.pathname = `/${normalized.replace(/^\/+/, '')}`
+  }
+  return url.href
 }
 
 /** `!!js 'expr'` → 用 Function 求值, 拿不到宿主上下文是刻意的 */

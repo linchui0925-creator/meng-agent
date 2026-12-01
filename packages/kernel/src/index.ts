@@ -16,7 +16,7 @@ import {
   type MountedRow,
   type NodeRecord,
 } from '@meng/core'
-import { loadPatches } from '@meng/core/loader'
+import { loadPatches, moduleImportUrl } from '@meng/core/loader'
 
 export const name = 'meng-kernel'
 export const inject: string[] = []
@@ -86,7 +86,7 @@ async function collectInvariants(mounted: MountedRow[]): Promise<Invariant[]> {
   const out: Invariant[] = []
   for (const row of mounted) {
     try {
-      const mod = (await import(row.specifier)) as { invariant?: Invariant }
+      const mod = (await import(moduleImportUrl(row.specifier))) as { invariant?: Invariant }
       if (mod.invariant?.checks?.length) out.push(mod.invariant)
     } catch {
       // 第三方模块不导出自检是允许的；其装载状态仍由 graph 守门。

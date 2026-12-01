@@ -13,6 +13,7 @@ import { Worker } from 'node:worker_threads'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { moduleImportUrl } from '@meng/core/loader'
 import type {
   AdapterCapabilityReport,
   AdapterHealth,
@@ -143,7 +144,7 @@ export class LibraryAdapter<M = unknown> implements ProjectAdapter {
   private async load(): Promise<M> {
     if (this.options.load) return this.options.load()
     const target = this.options.entry ?? this.options.source?.entry ?? this.options.source?.package ?? this.id
-    return await import(target) as M
+    return await import(moduleImportUrl(target)) as M
   }
 }
 

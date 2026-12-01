@@ -1,0 +1,17 @@
+{
+  "version": "0.2.5",
+  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.5/meng-0.2.5-win-x64.zip",
+  "mirrors": [
+    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.5/meng-0.2.5-win-x64.zip",
+    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.5/meng-0.2.5-win-x64.zip"
+  ],
+  "sha256": "734d5110840389e306f8b750c67ddcd0c873f8029d229915bcc2262c8a7fd2b4",
+  "size": 175802101,
+  "publishedAt": 1796102340082,
+  "platform": "win32",
+  "arch": [
+    "x64"
+  ],
+  "notes": "修复 Windows 插件入口路径加载失败。",
+  "signature": "sAdN/VovhFvUGdDdA/Axs4JhFJpA5TX+/30RNFqsrnniDNZrcP4ZW/Oob6DVpoRP/jZ9NBya4jf+deVQ/jWyCA=="
+}
