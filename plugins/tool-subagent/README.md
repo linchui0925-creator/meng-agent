@@ -1,3 +1,9 @@
-# subagent 工具
+# subagent tool
 
-把相互独立、边界清楚的目标交给子智能体。子智能体使用独立会话和上下文，父会话只接收最终报告。
+Start a bounded side task in an isolated child session.
+
+- `subagent` returns immediately with `id`, `sessionId`, and `status=running`.
+- The parent continues its critical path.
+- `subagent_status` checks progress without waiting.
+- `subagent_wait` waits only when joining; a deadline returns `running`, not failure.
+- Completion is appended to the parent session as a notification.

@@ -1,5 +1,5 @@
 import type { Ctx, Disposer } from '@meng/core'
-import { getSubagent } from '@meng/subagent'
+import { getSubagent, type SubagentSnapshot } from '@meng/subagent'
 import type { ToolService } from '@meng/tools'
 
 export const name = 'meng-plugin-tool-subagent'
@@ -15,7 +15,7 @@ export function apply(ctx: Ctx): Disposer {
     name: 'subagent',
     group: 'subagent',
     description:
-      '主动把边界清楚、可独立验收的旁路目标交给子智能体。主代理应继续关键路径；Explorer/Reviewer 只读调查，Worker 只能在声明的 write_scope 内写。需要共享连续推理的主任务不要拆。子智能体不继承当前对话，只看目标和工作区。',
+      'Start a bounded side task in a separate child session. Return immediately with a subagent id; continue the main critical path. Use subagent_status to poll and subagent_wait only when you need to join. Explorer/Reviewer are read-only; Worker must declare write_scope.',
     parameters: {
       type: 'object',
       properties: {
@@ -29,8 +29,8 @@ export function apply(ctx: Ctx): Disposer {
       additionalProperties: false,
     },
     mutates: true,
-    timeoutMs: 10 * 60_000,
-    async handler(args, _ctx, call) {
+    timeoutMs: 30_000,
+    handler(args, _ctx, call) {
       const parentSessionId = call?.sessionId
       if (!parentSessionId) return { ok: false, text: '', error: 'subagent 需要父会话' }
       const objective = String(args.objective ?? '').trim()
@@ -57,20 +57,76 @@ export function apply(ctx: Ctx): Disposer {
       } catch (error) {
         return { ok: false, text: '', error: error instanceof Error ? error.message : String(error) }
       }
-      const result = await run.done
-      if (result.status !== 'completed') {
-        return {
-          ok: false,
-          text: '',
-          error: `子智能体 ${result.status}: ${result.error ?? result.summary}`,
-          value: result,
-        }
-      }
       return {
         ok: true,
-        text: `子智能体 ${role} 完成 (${result.sessionId})\n${result.summary}`,
-        value: { ...result, role, ...(writeScope.length ? { writeScope } : {}) },
+        text: `Subagent started: ${run.id} (${run.sessionId}). Continue the main critical path; use subagent_status to check progress.`,
+        value: {
+          id: run.id,
+          sessionId: run.sessionId,
+          status: 'running',
+          role,
+          ...(writeScope.length ? { writeScope } : {}),
+        },
       }
+    },
+  }))
+
+  offs.push(tools.register({
+    name: 'subagent_status',
+    group: 'subagent',
+    description: 'Check one child session or all child sessions without waiting. running is not a failure.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Optional subagent id. Omit to list children of the current parent session.' },
+      },
+      additionalProperties: false,
+    },
+    mutates: false,
+    handler(args, _ctx, call) {
+      const parentSessionId = call?.sessionId
+      if (!parentSessionId) return { ok: false, text: '', error: 'subagent_status 需要父会话' }
+      const id = typeof args.id === 'string' ? args.id.trim() : ''
+      if (id) {
+        const snapshot = subagent.status(id)
+        if (!snapshot) return { ok: false, text: '', error: `子智能体不存在: ${id}` }
+        return { ok: true, text: formatSnapshot(snapshot), value: snapshot }
+      }
+      const snapshots = subagent.list(parentSessionId).map((run) => run.snapshot())
+      return {
+        ok: true,
+        text: snapshots.length ? snapshots.map(formatSnapshot).join('\n') : 'No child sessions.',
+        value: { runs: snapshots },
+      }
+    },
+  }))
+
+  offs.push(tools.register({
+    name: 'subagent_wait',
+    group: 'subagent',
+    description: 'Wait for a child session up to the given deadline. A deadline is not failure; running is returned as running.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Subagent id returned by subagent.' },
+        timeout_ms: { type: 'number', description: 'Maximum wait in milliseconds; default 30000, maximum 300000.' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    mutates: false,
+    async handler(args, _ctx, call) {
+      if (!call?.sessionId) return { ok: false, text: '', error: 'subagent_wait 需要父会话' }
+      const id = String(args.id ?? '').trim()
+      if (!id) return { ok: false, text: '', error: 'subagent_wait 需要 id' }
+      const timeout = Number(args.timeout_ms ?? 30_000)
+      if (!Number.isFinite(timeout) || timeout <= 0) return { ok: false, text: '', error: 'timeout_ms 必须是正数' }
+      const snapshot = await subagent.wait(id, Math.min(Math.floor(timeout), 300_000))
+      if (!snapshot) return { ok: false, text: '', error: `子智能体不存在: ${id}` }
+      const text = snapshot.status === 'running'
+        ? `Subagent ${id} is still running after ${Math.min(Math.floor(timeout), 300_000)}ms. Continue the main path or poll again.`
+        : formatSnapshot(snapshot)
+      return { ok: true, text, value: snapshot }
     },
   }))
 
@@ -78,14 +134,24 @@ export function apply(ctx: Ctx): Disposer {
     id: 'tool/subagent',
     order: 128,
     render: () => [
-      '主代理负责关键路径。出现至少两个独立旁路任务时，主动启动 Explorer/Reviewer/Worker，不要等用户点名。',
-      'Explorer 只做只读定位和证据收集；Reviewer 只做独立审查；Worker 才可写，且必须声明 write_scope。',
-      '并行 Worker 的 write_scope 必须互不重叠；重叠时串行执行。',
-      '强依赖当前推理、目标未定义或需要完整父上下文的任务不要拆。父代理不要重复子代理已经完成的工作。',
+      'Start a child only for a bounded side task with a non-overlapping write scope.',
+      'After starting, continue the main critical path immediately. Do not wait for the child by default.',
+      'Poll with subagent_status at phase boundaries. Use subagent_wait only when you need to merge the result.',
+      'A running child is not a failure. Only repeated calls, no progress, an explicit error, or cancellation should trigger intervention.',
+      'A child completion is delivered as a parent-session notification. Do not repeat work the child completed.',
     ].join('\n'),
   }) ?? (() => undefined))
 
   return () => {
     for (const off of offs.reverse()) off()
   }
+}
+
+
+function formatSnapshot(snapshot: SubagentSnapshot): string {
+  const target = snapshot.writeScope?.length ? ` scope=${snapshot.writeScope.join(',')}` : ''
+  const last = snapshot.lastTool ? ` lastTool=${snapshot.lastTool}` : ''
+  const summary = snapshot.summary ? `\n${snapshot.summary}` : ''
+  const error = snapshot.error ? ` error=${snapshot.error}` : ''
+  return `subagent ${snapshot.id} status=${snapshot.status} settled=${snapshot.settled} toolCalls=${snapshot.toolCalls}${target}${last}${error}${summary}`
 }

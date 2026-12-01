@@ -9,6 +9,7 @@ import type { Ctx, Disposer } from '@meng/core'
 export const SUBAGENT_CAPABILITY = 'subagent'
 
 export type SubagentStatus = 'completed' | 'failed' | 'aborted' | 'budget-limited'
+export type SubagentLiveStatus = 'running' | 'waiting_external' | 'stalled' | SubagentStatus
 export type SubagentRole = 'explorer' | 'reviewer' | 'worker'
 
 export interface SubagentRequest {
@@ -36,6 +37,27 @@ export interface SubagentResult {
   finishedAt: number
 }
 
+export interface SubagentSnapshot {
+  id: string
+  sessionId: string
+  /** running 表示仍在执行；超时本身不是失败。 */
+  status: SubagentLiveStatus
+  settled: boolean
+  role?: SubagentRole
+  writeScope?: string[]
+  startedAt: number
+  lastActivityAt: number
+  lastEventSeq?: number
+  lastTool?: string
+  lastText?: string
+  toolCalls: number
+  summary?: string
+  error?: string
+  finishedAt?: number
+  /** wait 到期时仍 running 的标记；不是失败。 */
+  waitTimedOut?: boolean
+}
+
 export interface SubagentRun {
   id: string
   sessionId: string
@@ -43,6 +65,8 @@ export interface SubagentRun {
   writeScope?: string[]
   startedAt: number
   done: Promise<SubagentResult>
+  snapshot(): SubagentSnapshot
+  wait(timeoutMs?: number): Promise<SubagentSnapshot>
   cancel(): void
 }
 
@@ -50,6 +74,8 @@ export interface SubagentService {
   start(input: SubagentRequest): SubagentRun
   get(id: string): SubagentRun | undefined
   list(parentSessionId?: string): SubagentRun[]
+  status(id: string): SubagentSnapshot | undefined
+  wait(id: string, timeoutMs?: number): Promise<SubagentSnapshot | undefined>
 }
 
 export function provideSubagent(ctx: Ctx, service: SubagentService): Disposer {

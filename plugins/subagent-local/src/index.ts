@@ -7,11 +7,13 @@ import type { PreDecision, ToolCall, ToolDef } from '@meng/tools'
 import type { SessionEvent, SessionService } from '@meng/session'
 import {
   provideSubagent,
+  type SubagentLiveStatus,
   type SubagentRequest,
   type SubagentResult,
   type SubagentRole,
   type SubagentRun,
   type SubagentService,
+  type SubagentSnapshot,
 } from '@meng/subagent'
 import { HttpError, type WebService } from '@meng/web'
 
@@ -23,12 +25,25 @@ export interface SubagentConfig {
   maxResultChars?: number
 }
 
+interface RunState {
+  status: SubagentLiveStatus
+  lastActivityAt: number
+  lastEventSeq?: number
+  lastTool?: string
+  lastText?: string
+  toolCalls: number
+  summary?: string
+  error?: string
+  finishedAt?: number
+}
+
 interface InternalRun extends SubagentRun {
   parentSessionId: string
   controller: AbortController
   settled: boolean
   role: SubagentRole
   writeScope: string[]
+  state: RunState
 }
 
 function errText(err: unknown): string {
@@ -186,6 +201,12 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
       active++
       childScopes.set(sessionId, { role, writeScope: normalizedScope, ...(workspace ? { workspace } : {}) })
 
+      const state: RunState = {
+        status: 'running',
+        lastActivityAt: startedAt,
+        toolCalls: 0,
+      }
+      let run: InternalRun
       const done = (async (): Promise<SubagentResult> => {
         let status: SubagentResult['status'] = 'failed'
         let error: string | undefined
@@ -198,8 +219,17 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
             signal: controller.signal,
             excludeTools: excludedToolsForRole(role),
           })) {
+            const latest = session.read(sessionId).at(-1)
+            state.lastActivityAt = Date.now()
+            if (latest) state.lastEventSeq = latest.seq
+            if (event.type === 'text') state.lastText = event.text
+            if (event.type === 'tool') {
+              state.lastTool = event.call.name
+              state.toolCalls++
+            }
             if (event.type === 'done') {
               status = event.reason === 'stop' ? 'completed' : event.reason === 'aborted' ? 'aborted' : 'failed'
+              state.status = status
               if (event.reason === 'error') error = event.error ?? '子智能体执行失败'
             }
           }
@@ -223,8 +253,13 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
           startedAt,
           finishedAt,
         }
-        const run = runs.get(id)
-        if (run) run.settled = true
+        state.status = status
+        state.summary = summary
+        state.error = error
+        state.finishedAt = finishedAt
+        state.lastActivityAt = finishedAt
+        const current = runs.get(id)
+        if (current) current.settled = true
         active = Math.max(0, active - 1)
         session.append(input.parentSessionId, 'subagent/completed', {
           id,
@@ -239,7 +274,24 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
         return result
       })()
 
-      const run: InternalRun = {
+      const snapshot = (): SubagentSnapshot => ({
+        id,
+        sessionId,
+        status: state.status,
+        settled: run.settled,
+        role,
+        ...(normalizedScope.length ? { writeScope: normalizedScope } : {}),
+        startedAt,
+        lastActivityAt: state.lastActivityAt,
+        ...(state.lastEventSeq === undefined ? {} : { lastEventSeq: state.lastEventSeq }),
+        ...(state.lastTool ? { lastTool: state.lastTool } : {}),
+        ...(state.lastText ? { lastText: state.lastText.slice(-500) } : {}),
+        toolCalls: state.toolCalls,
+        ...(state.summary ? { summary: state.summary } : {}),
+        ...(state.error ? { error: state.error } : {}),
+        ...(state.finishedAt === undefined ? {} : { finishedAt: state.finishedAt }),
+      })
+      run = {
         id,
         sessionId,
         parentSessionId: input.parentSessionId,
@@ -249,6 +301,22 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
         controller,
         role,
         writeScope: normalizedScope,
+        state,
+        snapshot,
+        async wait(timeoutMs = 30_000) {
+          const ms = Math.max(1, Math.min(Math.floor(timeoutMs), 300_000))
+          let timedOut = false
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const timeout = new Promise<void>((resolve) => {
+            timer = setTimeout(() => { timedOut = true; resolve() }, ms)
+          })
+          try {
+            await Promise.race([run.done.then(() => undefined), timeout])
+          } finally {
+            if (timer) clearTimeout(timer)
+          }
+          return { ...snapshot(), ...(timedOut ? { waitTimedOut: true } : {}) }
+        },
         cancel() {
           controller.abort('cancelled by parent')
         },
@@ -265,6 +333,12 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
         const run = runs.get(id)
         return run ? [run] : []
       })
+    },
+    status(id) {
+      return runs.get(id)?.snapshot()
+    },
+    async wait(id, timeoutMs = 30_000) {
+      return runs.get(id)?.wait(timeoutMs)
     },
   }
 
@@ -295,14 +369,14 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
       const parentSessionId = String(payload.sessionId ?? '')
       if (!parentSessionId) throw new HttpError('bad-request', '缺 sessionId')
       return {
-        runs: service.list(parentSessionId).map((run) => ({
-          id: run.id,
-          sessionId: run.sessionId,
-          role: run.role ?? 'explorer',
-          ...((run.writeScope ?? []).length ? { writeScope: run.writeScope } : {}),
-          startedAt: run.startedAt,
-          running: !runs.get(run.id)?.settled,
-        })),
+        runs: service.list(parentSessionId).map((run) => {
+          const snapshot = run.snapshot()
+          return {
+            ...snapshot,
+            role: snapshot.role ?? 'explorer',
+            running: !snapshot.settled,
+          }
+        }),
       }
     }))
   }

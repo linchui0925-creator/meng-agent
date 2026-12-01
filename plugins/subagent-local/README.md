@@ -1,3 +1,8 @@
-# 子智能体
+# Subagents
 
-在隔离会话中执行一个有界目标。子会话继承工作区，但不会复制父会话上下文；父会话只收到最终报告。
+Run a bounded objective in an isolated child session.
+
+- The child inherits the workspace but not the parent conversation.
+- Explorer and Reviewer are read-only; Worker writes only inside `write_scope`.
+- The parent can poll status or wait when it needs to join.
+- Long-running work stays `running`; elapsed time alone is not failure.
