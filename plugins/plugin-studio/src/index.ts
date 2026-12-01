@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { defineInvariant, type Ctx, type StatusGraph } from '@meng/core'
 import { buildPlugin } from './build.ts'
 import { packPlugin, verifyPlugin, verifyPluginPackage } from './package.ts'
@@ -149,7 +149,8 @@ export function apply(ctx: Ctx): void {
     const root = resolve(workspace ?? process.cwd())
     const target = resolve(root, raw)
     const rel = relative(root, target)
-    if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
+    const foreignWindowsPath = process.platform !== 'win32' && (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\'))
+    if (foreignWindowsPath || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
       throw new Error(`插件工坊路径必须位于当前工作区: ${raw}`)
     }
     return target

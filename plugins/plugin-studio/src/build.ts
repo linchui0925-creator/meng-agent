@@ -18,7 +18,12 @@ export async function buildPlugin(directory: string): Promise<BuildResult> {
   try {
     await exec(process.execPath, [require.resolve('typescript/lib/tsc.js'), '-p', join(dir, 'tsconfig.json')], {
       cwd: dir,
-      env: { ...process.env, CI: '1' },
+      env: {
+        ...process.env,
+        CI: '1',
+        // Electron 的 process.execPath 是应用本体；不加这个开关会重新启动梦，而不是执行 tsc。
+        ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+      },
       maxBuffer: 4 * 1024 * 1024,
     })
   } catch (error) {
@@ -107,7 +112,8 @@ function linkHostDependencyIfMissing(dir: string, id: string): Array<() => void>
   }
   const dest = join(dir, 'node_modules', ...id.split('/'))
   mkdirSync(dirname(dest), { recursive: true })
-  symlinkSync(entry, dest, 'dir')
+  // Windows 普通目录符号链接需要开发者模式；junction 普通用户即可创建。
+  symlinkSync(entry, dest, process.platform === 'win32' ? 'junction' : 'dir')
   return [() => {
     unlinkSync(dest)
     try { rmdirSync(dirname(dest)) } catch {}

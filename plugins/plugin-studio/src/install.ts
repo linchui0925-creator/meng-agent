@@ -2,12 +2,13 @@ import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFi
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { extract as extractTar, list as listTar } from 'tar'
 import { ProfileStore, type ProfilePackage } from '@meng/plugin-manifest'
 import { readSignature, readTrustStore, verifyArchiveSignature } from './signing.ts'
 import { validatePlugin } from './validate.ts'
-import { verifyPluginPackage } from './package.ts'
+import { isUnsafeArchivePath, verifyPluginPackage } from './package.ts'
 
 export interface ClientInstallInfo {
   dir: string
@@ -89,7 +90,7 @@ async function installArchiveUnlocked(profileDir: string, archive: string, optio
   const unpack = mkdtempSync(join(tmpdir(), 'meng-install-'))
   let transaction: string | undefined
   try {
-    const packageDir = extractPackage(file, unpack)
+    const packageDir = await extractPackage(file, unpack)
     const pkg = readPackage(packageDir)
     const name = String(pkg.name ?? '')
     const version = String(pkg.version ?? '')
@@ -180,7 +181,7 @@ async function installPackageUnlocked(
   const unpack = mkdtempSync(join(tmpdir(), 'meng-install-pm-'))
   let transaction: string | undefined
   try {
-    const packageDir = extractPackage(file, unpack)
+    const packageDir = await extractPackage(file, unpack)
     const pkg = readPackage(packageDir)
     const name = String(pkg.name ?? '')
     const version = String(pkg.version ?? '')
@@ -222,11 +223,13 @@ async function installPackageUnlocked(
       ? ['--ignore-workspace', 'install', '--ignore-scripts', '--no-frozen-lockfile', '--reporter=silent', '--config.auto-install-peers=false']
       : ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps']
     if (options.registry) args.push(`--registry=${options.registry}`)
-    await execFileAsync(manager, args, {
+    const invocation = packageManagerInvocation(manager, args)
+    await execFileAsync(invocation.command, invocation.args, {
       cwd: profile,
       env,
       maxBuffer: 8 * 1024 * 1024,
       timeout: 180_000,
+      windowsHide: true,
     })
     const installedPkg = readPackage(target)
     if (installedPkg.name !== name || installedPkg.version !== version) {
@@ -479,6 +482,18 @@ function exportEntry(exportsField: unknown, key: string): string | undefined {
   return undefined
 }
 
+
+export function packageManagerInvocation(
+  manager: 'npm' | 'pnpm',
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  comspec: string | undefined = process.env['ComSpec'],
+): { command: string; args: string[] } {
+  // Windows 的 npm / pnpm 是 .cmd 脚本，execFile 不能直接启动；必须经 cmd.exe。
+  if (platform === 'win32') return { command: comspec || 'cmd.exe', args: ['/d', '/s', '/c', manager, ...args] }
+  return { command: manager, args }
+}
+
 function pluginIdOf(pkg: Record<string, unknown>): string {
   const meng = pkg.meng && typeof pkg.meng === 'object' ? pkg.meng as Record<string, unknown> : undefined
   const plugin = meng?.plugin && typeof meng.plugin === 'object' ? meng.plugin as Record<string, unknown> : undefined
@@ -487,12 +502,13 @@ function pluginIdOf(pkg: Record<string, unknown>): string {
   return id
 }
 
-function extractPackage(archive: string, output: string): string {
-  const listing = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).split('\n').filter(Boolean)
-  if (!listing.length || listing.some((entry) => entry.startsWith('/') || entry.split('/').includes('..'))) {
+async function extractPackage(archive: string, output: string): Promise<string> {
+  const listing: string[] = []
+  await listTar({ file: archive, onReadEntry: (entry) => { listing.push(entry.path) } })
+  if (!listing.length || listing.some(isUnsafeArchivePath)) {
     throw new Error('插件包包含不安全路径')
   }
-  execFileSync('tar', ['-xzf', archive, '-C', output])
+  await extractTar({ file: archive, cwd: output, strict: true })
   const dir = join(output, 'package')
   if (!existsSync(join(dir, 'package.json'))) throw new Error('插件包缺少 package/package.json')
   const built = validatePlugin(dir)

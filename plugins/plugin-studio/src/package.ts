@@ -1,13 +1,22 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { create as createTar, extract as extractTar, list as listTar } from 'tar'
 import { createContext, runInvariants, StatusGraph, type ToolServiceLike } from './runtime.ts'
 import { buildPlugin } from './build.ts'
 import type { PackResult, VerifyResult } from './types.ts'
 import { validatePlugin } from './validate.ts'
+
+const nodeRequire = createRequire(import.meta.url)
+const packlist = nodeRequire('npm-packlist') as (options: {
+  path: string
+  package: Record<string, unknown>
+  edgesOut: Map<string, unknown>
+  workspaces: string[]
+  prefix: string
+}) => Promise<string[]>
 
 export async function packPlugin(directory: string, destination: string): Promise<PackResult> {
   const dir = resolve(directory)
@@ -18,24 +27,62 @@ export async function packPlugin(directory: string, destination: string): Promis
   const file = join(outDir, `${pkg.name.replace(/^@/, '').replaceAll('/', '-')}-${pkg.version}.tgz`)
   if (existsSync(file)) throw new Error(`分发包已存在: ${file}`)
   const restore = sanitizeWorkspaceProtocols(dir)
+  const stage = mkdtempSync(join(tmpdir(), 'meng-plugin-pack-'))
   try {
-    execFileSync('pnpm', ['pack', '--out', file], {
-      cwd: dir,
-      env: { ...process.env, CI: '1' },
-      stdio: 'pipe',
-      maxBuffer: 4 * 1024 * 1024,
-    })
+    await writePackageArchive(dir, file, stage)
   } catch (error) {
-    const row = error && typeof error === 'object' ? error as { message?: unknown; stdout?: unknown; stderr?: unknown } : {}
-    const message = typeof row.message === 'string' ? row.message : String(error)
-    const stdout = Buffer.isBuffer(row.stdout) ? row.stdout.toString('utf8') : typeof row.stdout === 'string' ? row.stdout : ''
-    const stderr = Buffer.isBuffer(row.stderr) ? row.stderr.toString('utf8') : typeof row.stderr === 'string' ? row.stderr : ''
-    const detail = [stderr, stdout].map((item) => item.trim()).filter(Boolean).join('\n')
-    throw new Error(`插件打包失败: ${message}${detail ? `\n${detail.slice(-8000)}` : ''}`)
+    rmSync(file, { force: true })
+    throw new Error(`插件打包失败: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
     restore()
+    rmSync(stage, { recursive: true, force: true })
   }
   return { file, name: pkg.name, version: pkg.version }
+}
+
+/**
+ * 用打包库直接生成 npm 兼容的 tgz，不再依赖用户电脑安装 pnpm。
+ * npm-packlist 负责 files/.npmignore 等规则；tar 负责压缩，Windows 和 macOS 走同一套代码。
+ */
+async function writePackageArchive(dir: string, file: string, stage: string): Promise<void> {
+  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>
+  const files = await packlist({
+    path: dir,
+    package: pkg,
+    edgesOut: new Map(),
+    workspaces: [],
+    prefix: dir,
+  })
+  if (!files.includes('package.json')) files.push('package.json')
+  files.sort()
+  const packageDir = join(stage, 'package')
+  mkdirSync(packageDir, { recursive: true })
+  for (const raw of files) {
+    const rel = raw.split('\\').join('/')
+    if (isUnsafeArchivePath(rel)) throw new Error(`插件包包含非法路径: ${raw}`)
+    const source = resolve(dir, rel)
+    const inside = relative(dir, source)
+    if (inside === '..' || inside.startsWith(`..${sep}`) || pathIsAbsolute(inside)) {
+      throw new Error(`插件包包含越界路径: ${raw}`)
+    }
+    const target = resolve(packageDir, rel)
+    const targetInside = relative(packageDir, target)
+    if (targetInside === '..' || targetInside.startsWith(`..${sep}`) || pathIsAbsolute(targetInside)) {
+      throw new Error(`插件包包含越界路径: ${raw}`)
+    }
+    mkdirSync(dirname(target), { recursive: true })
+    cpSync(source, target, { recursive: true, force: true, dereference: true })
+  }
+  await createTar({ gzip: true, file, cwd: stage, portable: true }, ['package'])
+}
+
+export function isUnsafeArchivePath(value: string): boolean {
+  const normalized = value.replace(/\\/g, '/')
+  return !normalized || normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized) || normalized.split('/').includes('..')
+}
+
+function pathIsAbsolute(value: string): boolean {
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
 }
 
 export async function verifyPlugin(directory: string): Promise<VerifyResult> {
@@ -99,12 +146,12 @@ export async function verifyPluginPackage(archive: string): Promise<VerifyResult
   const file = resolve(archive)
   const root = mkdtempSync(join(tmpdir(), 'meng-plugin-verify-'))
   try {
-    const listing = execFileSync('tar', ['-tzf', file], { encoding: 'utf8' })
-    const entries = listing.split('\n').filter(Boolean)
-    if (!entries.length || entries.some((entry) => entry.startsWith('/') || entry.split('/').includes('..'))) {
+    const entries: string[] = []
+    await listTar({ file, onReadEntry: (entry) => { entries.push(entry.path) } })
+    if (!entries.length || entries.some(isUnsafeArchivePath)) {
       throw new Error('压缩包包含不安全路径')
     }
-    execFileSync('tar', ['-xzf', file, '-C', root])
+    await extractTar({ file, cwd: root, strict: true })
     const dir = join(root, 'package')
     if (!existsSync(join(dir, 'package.json'))) throw new Error('压缩包缺少 package/package.json')
     linkDependencies(dir)
@@ -148,7 +195,7 @@ function packageVersion(id: string): string {
 function resolveDependencyEntry(id: string): string {
   let entry: string
   try {
-    entry = createRequire(import.meta.url).resolve(id)
+    entry = nodeRequire.resolve(id)
   } catch (original) {
     let dir = import.meta.dirname
     while (true) {
@@ -199,5 +246,5 @@ function linkPeer(dir: string, id: string): void {
   }
   const dest = join(dir, 'node_modules', id)
   mkdirSync(dirname(dest), { recursive: true })
-  symlinkSync(entry, dest, 'dir')
+  symlinkSync(entry, dest, process.platform === 'win32' ? 'junction' : 'dir')
 }
