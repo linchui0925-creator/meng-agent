@@ -156,6 +156,9 @@ importers:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
+      '@esbuild/win32-x64':
+        specifier: 0.28.2
+        version: 0.28.2
       electron:
         specifier: ^38.0.0
         version: 38.8.6
@@ -392,6 +395,12 @@ importers:
       '@meng/plugin-policy-timeout':
         specifier: workspace:*
         version: link:../../plugins/policy-timeout
+      '@meng/plugin-prompt-docs':
+        specifier: workspace:*
+        version: link:../../plugins/prompt-docs
+      '@meng/plugin-self-extension':
+        specifier: workspace:*
+        version: link:../../plugins/self-extension
       '@meng/plugin-skill-local':
         specifier: workspace:*
         version: link:../../plugins/skill-local
@@ -803,50 +812,20 @@ importers:
         specifier: ^8.0.0
         version: 8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
 
-  plugins/collab-ui:
-    devDependencies:
-      '@meng/modules':
-        specifier: workspace:*
-        version: link:../../packages/modules
-      '@meng/ui':
-        specifier: workspace:*
-        version: link:../../packages/ui
-      '@types/react':
-        specifier: ^19.3.0
-        version: 19.3.0
-      '@vitejs/plugin-react':
-        specifier: ^6.1.2
-        version: 6.1.2(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-      react:
-        specifier: ^19.3.1
-        version: 19.3.1
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
-      vite:
-        specifier: ^8.0.0
-        version: 8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
-
   plugins/completion-gate:
     dependencies:
       '@meng/core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@meng/loop':
+      '@meng/prompt':
         specifier: workspace:*
-        version: link:../../packages/loop
+        version: link:../../packages/prompt
       '@meng/run-state':
         specifier: workspace:*
         version: link:../../packages/run-state
       '@meng/session':
         specifier: workspace:*
         version: link:../../packages/session
-      '@meng/task-router':
-        specifier: workspace:*
-        version: link:../../packages/task-router
-      '@meng/tools':
-        specifier: workspace:*
-        version: link:../../packages/tools
 
   plugins/config-local:
     dependencies:
@@ -924,12 +903,6 @@ importers:
       '@meng/web':
         specifier: workspace:*
         version: link:../../packages/web
-
-  plugins/hello:
-    dependencies:
-      '@meng/core':
-        specifier: workspace:*
-        version: link:../../packages/core
 
   plugins/jobs-local:
     dependencies:
@@ -1121,6 +1094,49 @@ importers:
         specifier: workspace:*
         version: link:../../packages/tools
 
+  plugins/prompt-docs:
+    dependencies:
+      '@meng/config':
+        specifier: workspace:*
+        version: link:../../packages/config
+      '@meng/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@meng/prompt':
+        specifier: workspace:*
+        version: link:../../packages/prompt
+      '@meng/session':
+        specifier: workspace:*
+        version: link:../../packages/session
+      '@meng/web':
+        specifier: workspace:*
+        version: link:../../packages/web
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@meng/modules':
+        specifier: workspace:*
+        version: link:../../packages/modules
+      '@types/node':
+        specifier: ^22.10.2
+        version: 22.20.5
+      '@types/react':
+        specifier: ^19.3.0
+        version: 19.3.0
+      '@vitejs/plugin-react':
+        specifier: ^6.1.2
+        version: 6.1.2(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vite:
+        specifier: ^8.0.0
+        version: 8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+
   plugins/provider-deepseek:
     dependencies:
       '@meng/config':
@@ -1175,60 +1191,6 @@ importers:
         specifier: workspace:*
         version: link:../../packages/web
 
-  plugins/quick-countdown:
-    devDependencies:
-      '@meng/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@meng/modules':
-        specifier: workspace:*
-        version: link:../../packages/modules
-      '@types/node':
-        specifier: ^22.10.2
-        version: 22.20.5
-      '@types/react':
-        specifier: ^19.3.0
-        version: 19.3.0
-      '@vitejs/plugin-react':
-        specifier: ^6.1.2
-        version: 6.1.2(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-      react:
-        specifier: ^19.3.1
-        version: 19.3.1
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
-      vite:
-        specifier: ^8.0.0
-        version: 8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
-
-  plugins/quick-notes:
-    devDependencies:
-      '@meng/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@meng/modules':
-        specifier: workspace:*
-        version: link:../../packages/modules
-      '@types/node':
-        specifier: ^22.10.2
-        version: 22.20.5
-      '@types/react':
-        specifier: ^19.3.0
-        version: 19.3.0
-      '@vitejs/plugin-react':
-        specifier: ^6.1.2
-        version: 6.1.2(vite@8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
-      react:
-        specifier: ^19.3.1
-        version: 19.3.1
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
-      vite:
-        specifier: ^8.0.0
-        version: 8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
-
   plugins/schedules-local:
     dependencies:
       '@meng/core':
@@ -1270,6 +1232,24 @@ importers:
       vite:
         specifier: ^8.0.0
         version: 8.3.5(@types/node@22.20.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+
+  plugins/self-extension:
+    dependencies:
+      '@meng/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@meng/loop':
+        specifier: workspace:*
+        version: link:../../packages/loop
+      '@meng/prompt':
+        specifier: workspace:*
+        version: link:../../packages/prompt
+      '@meng/session':
+        specifier: workspace:*
+        version: link:../../packages/session
+      '@meng/tools':
+        specifier: workspace:*
+        version: link:../../packages/tools
 
   plugins/skill-local:
     dependencies:
@@ -4494,8 +4474,7 @@ snapshots:
   '@esbuild/win32-ia32@0.28.2':
     optional: true
 
-  '@esbuild/win32-x64@0.28.2':
-    optional: true
+  '@esbuild/win32-x64@0.28.2': {}
 
   '@floating-ui/core@1.8.0':
     dependencies:
