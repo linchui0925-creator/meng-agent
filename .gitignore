@@ -39,3 +39,7 @@ plugins/dsh-purge/
 apps/web/public/plugins/dsh-purge/
 apps/desktop/release/
 apps/desktop/dist/
+
+# 本机运行数据和临时脚本，不进公开仓库
+/4782/
+/time_reminder.sh

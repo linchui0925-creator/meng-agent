@@ -142,11 +142,6 @@ function sumMs(results: Array<{ ms: number }>): number {
   return results.reduce((acc, r) => acc + r.ms, 0)
 }
 
-/** 示例插件清单。冒烟/demo 用它验证工具循环 */
-export function helloPatch(): string {
-  return fileURLToPath(new URL('../../../plugins/hello/meng.patch.yml', import.meta.url))
-}
-
 /**
  * 真供应商清单: DeepSeek + OpenAI 兼容**全装**。
  *
