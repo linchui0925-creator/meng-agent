@@ -10,6 +10,8 @@ export function SidebarNav({
   plugins,
   activeView,
   onViewChange,
+  activePluginRoute,
+  openPluginRoute,
   themeMode,
   onThemeChange,
 }: {
@@ -18,6 +20,8 @@ export function SidebarNav({
   plugins: unknown
   activeView: 'chat' | 'tasks'
   onViewChange: (view: 'chat' | 'tasks') => void
+  activePluginRoute?: string
+  openPluginRoute: (route: string) => void
   /** 主题的**模式** (light/dark/system), 不是解析后的深浅 */
   themeMode: ThemeMode
   /** 写主题。归宿主 —— 侧栏自己不碰 localStorage */
@@ -55,7 +59,7 @@ export function SidebarNav({
       </button>
 
       {/* 通用工具位：主题、计算器等独立前端插件从这里挂入，核心不 import 具体实现。 */}
-      <Slot name="sidebar.utility" props={{ themeMode, onThemeChange }} />
+      <Slot name="sidebar.utility" props={{ themeMode, onThemeChange, activePluginRoute, openPluginRoute }} />
 
       {pluginCount > 0 && (
         <div className={styles.pluginGroup} data-plugin-nav-group="">

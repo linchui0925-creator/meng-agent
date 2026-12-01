@@ -404,6 +404,10 @@ function ContextMeter({
   const pct = total !== undefined && total > 0 ? Math.min(100, Math.round((used / total) * 100)) : undefined
   const high = status?.thresholdTokens === undefined ? (pct ?? 0) >= 85 : used >= status.thresholdTokens
   const unavailable = pending || loading
+  const ringColor = high ? 'var(--meng-alias-warning)' : 'var(--meng-alias-accent)'
+  const ring = pct === undefined
+    ? undefined
+    : `conic-gradient(${ringColor} ${pct}%, var(--meng-alias-border-l1) 0)`
   return (
     <button
       type="button"
@@ -412,21 +416,23 @@ function ContextMeter({
       data-context-button=""
       data-active={active ? '' : undefined}
       disabled={unavailable}
+      aria-label={pending ? '发送第一条消息后可查看上下文' : loading ? '正在读取上下文状态' : `上下文 ${pct === undefined ? formatTokens(used) : `${pct}%`}`}
       aria-haspopup="dialog"
       aria-expanded={active}
-      title={pending ? '发送第一条消息后可查看上下文' : loading ? '正在读取上下文状态' : `当前上下文约 ${used} / ${total} tokens；包含系统提示、工具说明和会话历史`}
+      title={pending ? '发送第一条消息后可查看上下文' : loading ? '正在读取上下文状态' : `当前上下文约 ${used}${total !== undefined ? ` / ${total}` : ''} tokens；包含系统提示、工具说明和会话历史`}
       onClick={onClick}
     >
-      <span className={styles.contextLabel}>上下文</span>
-      {pct !== undefined && !unavailable && (
-        <span className={styles.contextTrack} aria-hidden="true">
-          <span className={styles.contextFill} style={{ width: `${pct}%` }} />
+      <span className={styles.contextOrb} aria-hidden="true">
+        {!unavailable && pct !== undefined && <span className={styles.contextRing} style={{ background: ring }} />}
+        <span className={styles.contextValue}>
+          {pending ? '·' : loading ? '…' : pct !== undefined ? `${pct}%` : formatTokens(used)}
+        </span>
+      </span>
+      {!unavailable && (
+        <span className={styles.contextTip} role="tooltip">
+          {formatTokens(used)}{total !== undefined ? ` / ${formatTokens(total)}` : ''} tokens{high ? ' · 建议整理' : ''}
         </span>
       )}
-      <span className={styles.contextText}>
-        {pending ? '发送后可用' : loading ? '读取中' : `${formatTokens(used)}${total !== undefined ? ` / ${formatTokens(total)}` : ''}`}
-      </span>
-      {!unavailable && <span className={styles.contextChev} aria-hidden="true"><ChevronIcon /></span>}
     </button>
   )
 }

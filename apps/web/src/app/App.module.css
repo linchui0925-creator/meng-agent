@@ -727,13 +727,27 @@
   padding: var(--meng-specific-space-5) var(--meng-specific-space-4);
 }
 
+/* 会话级运行状态：后台任务只在顶部留一条摘要，不挤占输入区。 */
+.sessionActivity {
+  position: relative;
+  z-index: 3;
+  flex: none;
+  width: 100%;
+  padding: var(--meng-specific-space-2) var(--meng-specific-space-4) 0;
+}
+
+.sessionActivity:empty {
+  display: none;
+}
+
 .thread {
   display: flex;
   flex-direction: column;
-  gap: var(--meng-specific-space-5);
+  width: 100%;
   max-width: var(--meng-specific-content-max);
   margin: 0 auto;
   padding-bottom: var(--meng-specific-space-4);
+  gap: var(--meng-specific-space-5);
 }
 
 /* ── 空状态 ── */
@@ -1068,6 +1082,34 @@
   color: var(--meng-alias-fg-primary);
 }
 
+.toolLive {
+  margin-top: var(--meng-specific-space-2);
+  overflow: hidden;
+  border: 1px solid var(--meng-alias-border-l1);
+  border-radius: var(--meng-specific-radius-sm);
+  background: var(--meng-alias-bg-inset);
+}
+.toolLiveHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--meng-specific-space-2);
+  min-height: 25px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--meng-alias-border-l1);
+  color: var(--meng-alias-fg-muted);
+  font-size: 9.5px;
+}
+.toolLiveBody {
+  max-height: 132px;
+  margin: 0;
+  padding: 7px 9px 8px;
+  overflow: auto;
+  color: var(--meng-alias-fg-code);
+  font: 10px/1.55 var(--meng-specific-font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .toolArgs {
   margin: var(--meng-specific-space-2) 0 0;
   padding: var(--meng-specific-space-2) var(--meng-specific-space-3);
@@ -1304,6 +1346,8 @@
   flex: none;
   padding: var(--meng-specific-space-3) var(--meng-specific-space-4) var(--meng-specific-space-3);
   background: transparent;
+  container-type: inline-size;
+  container-name: composer-area;
 }
 
 .composerWrap::before {
@@ -2051,25 +2095,75 @@
 }
 
 .composer {
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
+  width: 100%;
   max-width: var(--meng-specific-composer-max);
   margin: 0 auto;
-  border: 1px solid var(--meng-alias-border-glass);
-  border-radius: var(--meng-specific-radius-xl);
-  background: var(--meng-alias-bg-glass-strong);
-  box-shadow: var(--meng-alias-shadow-md);
-  backdrop-filter: blur(24px) saturate(1.12);
+  border: 1px solid color-mix(in srgb, var(--meng-alias-border-glass) 72%, var(--meng-alias-accent-subtle));
+  border-radius: 22px;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--meng-alias-bg-glass-strong) 91%, transparent),
+    color-mix(in srgb, var(--meng-alias-bg-surface) 72%, transparent)
+  );
+  box-shadow:
+    var(--meng-alias-shadow-md),
+    inset 0 1px 0 color-mix(in srgb, var(--meng-alias-bg-surface) 74%, transparent);
+  backdrop-filter: blur(24px) saturate(1.16);
   transition:
-    border-color var(--meng-specific-dur-fast) var(--meng-specific-ease),
-    box-shadow var(--meng-specific-dur-fast) var(--meng-specific-ease);
+    border-color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    box-shadow var(--meng-specific-dur-base) var(--meng-specific-ease),
+    background var(--meng-specific-dur-base) var(--meng-specific-ease);
+}
+
+/*
+  WebGPU 画布铺在输入框下面。它向左、右、下各溢出一点，形成柔光边缘；
+  上层内容仍然保持独立 stacking context，不会被光效盖住。
+*/
+.composerGlow {
+  position: absolute;
+  inset: -20px -16px -18px;
+  z-index: -1;
+  width: calc(100% + 32px);
+  height: calc(100% + 38px);
+  border-radius: 36px;
+  pointer-events: none;
+  opacity: 0.42;
+  filter: blur(15px) saturate(1.12);
+  background:
+    radial-gradient(ellipse at 14% 54%, color-mix(in srgb, var(--meng-alias-accent) 24%, transparent), transparent 38%),
+    radial-gradient(ellipse at 78% 64%, color-mix(in srgb, var(--meng-alias-live) 17%, transparent), transparent 36%),
+    radial-gradient(ellipse at 94% 32%, color-mix(in srgb, var(--meng-alias-warning) 14%, transparent), transparent 32%);
+  transition:
+    opacity var(--meng-specific-dur-slow) var(--meng-specific-ease),
+    filter var(--meng-specific-dur-slow) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-slow) var(--meng-specific-ease);
+}
+
+.composer:focus-within .composerGlow {
+  opacity: 0.82;
+  filter: blur(18px) saturate(1.28);
+  transform: translateY(-2px) scale(1.006);
+}
+
+.composer[data-busy] .composerGlow {
+  opacity: 0.9;
+  animation: composerGlowBreathe 3.4s ease-in-out infinite;
+}
+
+@keyframes composerGlowBreathe {
+  0%, 100% { opacity: 0.68; transform: translateY(-1px) scale(1.002); }
+  50% { opacity: 0.94; transform: translateY(-3px) scale(1.012); }
 }
 
 /* 第一行: ＋ + 工具条 + 输入框。**输入框吃掉剩余宽度**, 发送键不在这一行 ——
    它挪到下面那条环境栏的右端, 和"用哪个模型"挨着（那是同一类决定） */
 .composerInputRow {
   display: flex;
-  align-items: flex-end;
+  align-items: flex-start;
   gap: var(--meng-specific-space-2);
   padding: var(--meng-specific-space-3) var(--meng-specific-space-3) var(--meng-specific-space-2);
   min-width: 0;
@@ -2098,38 +2192,103 @@
   禁用时退成 inset 底: 不是变淡, 是变成"这里现在没有东西"。
 */
 .send {
+  position: relative;
+  isolation: isolate;
   display: grid;
   flex: none;
   place-items: center;
-  width: var(--meng-specific-control-h);
-  height: var(--meng-specific-control-h);
+  width: 38px;
+  height: 38px;
   padding: 0;
-  border: 0;
-  border-radius: var(--meng-specific-radius-full);
-  background: var(--meng-alias-accent);
+  border: 1px solid color-mix(in srgb, var(--meng-alias-fg-on-accent) 26%, transparent);
+  border-radius: 14px;
+  background: linear-gradient(145deg, var(--meng-alias-accent), var(--meng-alias-accent-hover));
   color: var(--meng-alias-fg-on-accent);
+  box-shadow:
+    0 10px 24px color-mix(in srgb, var(--meng-alias-accent) 28%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--meng-alias-fg-on-accent) 28%, transparent);
   cursor: pointer;
   transition:
-    background var(--meng-specific-dur-fast) var(--meng-specific-ease),
-    transform var(--meng-specific-dur-fast) var(--meng-specific-ease);
+    background var(--meng-specific-dur-base) var(--meng-specific-ease),
+    border-color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    box-shadow var(--meng-specific-dur-base) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-base) var(--meng-specific-ease);
+}
+
+/* 外圈光只属于主操作；它跟着发送键一起呼吸，不铺满输入框。 */
+.send::before {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  z-index: -1;
+  border-radius: 20px;
+  background: conic-gradient(
+    from 110deg,
+    transparent,
+    color-mix(in srgb, var(--meng-alias-live) 52%, transparent),
+    transparent 38%,
+    color-mix(in srgb, var(--meng-alias-warning) 34%, transparent),
+    transparent 70%
+  );
+  filter: blur(7px);
+  opacity: 0.58;
+  animation: sendAura 5.2s linear infinite;
+}
+
+/* 内层高光让按压时像“玻璃键陷下去”，而不是单纯缩小。 */
+.send::after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  border-radius: 12px;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--meng-alias-fg-on-accent) 20%, transparent),
+    transparent 58%
+  );
+  pointer-events: none;
 }
 
 .send:hover:not(:disabled) {
-  background: var(--meng-alias-accent-hover);
+  background: linear-gradient(145deg, var(--meng-alias-accent-hover), var(--meng-alias-accent));
+  box-shadow:
+    0 14px 30px color-mix(in srgb, var(--meng-alias-accent) 34%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--meng-alias-fg-on-accent) 34%, transparent);
+  transform: translateY(-1px) scale(1.02);
 }
 
 .send:active:not(:disabled) {
-  background: var(--meng-alias-accent-active);
-  transform: scale(0.94);
+  background: linear-gradient(145deg, var(--meng-alias-accent-active), var(--meng-alias-accent-hover));
+  box-shadow:
+    0 5px 14px color-mix(in srgb, var(--meng-alias-accent) 22%, transparent),
+    inset 0 2px 5px color-mix(in srgb, var(--meng-alias-fg-on-accent) 12%, transparent);
+  transform: translateY(1px) scale(0.95);
+}
+
+.send:focus-visible {
+  outline: 2px solid var(--meng-alias-focus-ring);
+  outline-offset: 3px;
 }
 
 .send:disabled {
+  border-color: transparent;
   background: var(--meng-alias-bg-inset);
   color: var(--meng-alias-fg-muted);
+  box-shadow: none;
   cursor: not-allowed;
 }
 
+.send:disabled::before {
+  display: none;
+}
+
+@keyframes sendAura {
+  to { transform: rotate(360deg); }
+}
+
 .send svg {
+  position: relative;
+  z-index: 2;
   width: 16px;
   height: 16px;
 }
@@ -2139,7 +2298,7 @@
 .composerActions {
   display: flex;
   flex: none;
-  align-self: flex-end;
+  align-self: flex-start;
   align-items: center;
   gap: var(--meng-specific-space-1);
 }
@@ -2148,10 +2307,12 @@
   display: none;
 }
 
-/* 聚焦时描边变蓝 + 一圈淡蓝。1px 的实线环太"硬"，3px 的淡色像光晕 */
+/* 聚焦时描边变蓝 + 一圈淡蓝。1px 的实线环太"硬"，4px 的淡色像光晕。 */
 .composer:focus-within {
-  border-color: var(--meng-alias-accent);
-  box-shadow: 0 0 0 3px var(--meng-alias-accent-subtle);
+  border-color: color-mix(in srgb, var(--meng-alias-accent) 68%, var(--meng-alias-border-glass));
+  box-shadow:
+    var(--meng-alias-shadow-md),
+    0 0 0 4px color-mix(in srgb, var(--meng-alias-accent) 9%, transparent);
 }
 
 .sendError {
@@ -2164,9 +2325,10 @@
 .hintRow {
   display: flex;
   justify-content: space-between;
-  gap: var(--meng-specific-space-3);
+  width: 100%;
   max-width: var(--meng-specific-composer-max);
   margin: var(--meng-specific-space-2) auto 0;
+  gap: var(--meng-specific-space-3);
   color: var(--meng-alias-fg-muted);
   font-size: var(--meng-specific-text-xs);
 }
@@ -2203,6 +2365,13 @@
 
 .panelSlot {
   flex: none;
+  width: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.panelSlot[data-open='true'] {
+  overflow: visible;
 }
 
 .panel {
@@ -2410,8 +2579,9 @@
 }
 
 @container shell (min-width: 1080px) {
-  .panelSlot {
+  .panelSlot[data-open='true'] {
     width: var(--meng-specific-panel-w);
+    overflow: visible;
   }
 }
 
@@ -2890,4 +3060,29 @@
   color: var(--meng-alias-fg-muted);
   font-size: 10px;
   line-height: 1.55;
+}
+.mainBase {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+}
+
+.mainBase[data-plugin-route] {
+  display: none;
+}
+
+.pluginRouteFallback {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  gap: var(--meng-specific-space-3);
+  padding: var(--meng-specific-space-6);
+  color: var(--meng-alias-fg-muted);
+  text-align: center;
+}
+
+.pluginRouteFallback p {
+  margin: 0;
 }

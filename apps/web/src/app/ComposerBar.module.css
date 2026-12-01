@@ -81,23 +81,41 @@
   font: inherit;
   font-size: var(--meng-specific-text-xs);
   line-height: 1.3;
-  border: 0;
-  border-radius: var(--meng-specific-radius-md);
+  border: 1px solid transparent;
+  border-radius: 9px;
   background: transparent;
   color: var(--meng-alias-fg-secondary);
   cursor: pointer;
   transition:
-    background 0.12s,
-    color 0.12s;
+    background var(--meng-specific-dur-base) var(--meng-specific-ease),
+    border-color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    box-shadow var(--meng-specific-dur-base) var(--meng-specific-ease),
+    color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-base) var(--meng-specific-ease);
 }
 
 .chip:hover {
-  background: var(--meng-alias-bg-hover);
+  border-color: var(--meng-alias-border-l1);
+  background: color-mix(in srgb, var(--meng-alias-bg-surface) 68%, transparent);
+  box-shadow: var(--meng-alias-shadow-sm);
   color: var(--meng-alias-fg-primary);
+  transform: translateY(-1px);
+}
+
+.chip:active:not(:disabled) {
+  background: var(--meng-alias-bg-active);
+  box-shadow: inset 0 1px 3px color-mix(in srgb, var(--meng-alias-fg-primary) 8%, transparent);
+  transform: translateY(1px) scale(0.97);
+}
+
+.chip:focus-visible {
+  outline: 2px solid var(--meng-alias-focus-ring);
+  outline-offset: 2px;
 }
 
 /* 打开时给它一个"按下去了"的样子: 弹层从它下面长出来, 两者必须连得上 */
 .chip[data-active] {
+  border-color: var(--meng-alias-border-l1);
   background: var(--meng-alias-bg-active);
   color: var(--meng-alias-fg-primary);
 }
@@ -146,16 +164,36 @@
   place-items: center;
   width: 22px;
   height: 22px;
-  border: 0;
-  border-radius: var(--meng-specific-radius-md);
+  border: 1px solid transparent;
+  border-radius: 9px;
   background: transparent;
   color: var(--meng-alias-fg-muted);
   cursor: pointer;
+  transition:
+    background var(--meng-specific-dur-base) var(--meng-specific-ease),
+    border-color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    box-shadow var(--meng-specific-dur-base) var(--meng-specific-ease),
+    color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-base) var(--meng-specific-ease);
 }
 
 .plus:hover {
-  background: var(--meng-alias-bg-hover);
+  border-color: var(--meng-alias-border-l1);
+  background: color-mix(in srgb, var(--meng-alias-bg-surface) 68%, transparent);
+  box-shadow: var(--meng-alias-shadow-sm);
   color: var(--meng-alias-fg-primary);
+  transform: translateY(-1px);
+}
+
+.plus:active {
+  background: var(--meng-alias-bg-active);
+  box-shadow: inset 0 1px 3px color-mix(in srgb, var(--meng-alias-fg-primary) 8%, transparent);
+  transform: translateY(1px) scale(0.94);
+}
+
+.plus:focus-visible {
+  outline: 2px solid var(--meng-alias-focus-ring);
+  outline-offset: 2px;
 }
 
 /* ── git ──
@@ -197,33 +235,82 @@
 /* ── 上下文用量 ── */
 
 .context {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 7px;
-  border: 1px solid var(--meng-alias-border-l1);
-  border-radius: var(--meng-specific-radius-md);
-  background: var(--meng-alias-bg-inset);
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--meng-alias-border-glass);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--meng-alias-bg-glass-strong) 78%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--meng-alias-bg-surface) 66%, transparent);
   color: var(--meng-alias-fg-secondary);
   font: inherit;
-  font-size: 11px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
+  transition:
+    background var(--meng-specific-dur-base) var(--meng-specific-ease),
+    border-color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    box-shadow var(--meng-specific-dur-base) var(--meng-specific-ease),
+    color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-base) var(--meng-specific-ease);
 }
 
-.contextLabel {
+.contextOrb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+
+.contextRing {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), currentColor calc(100% - 1.5px));
+  opacity: .92;
+}
+
+.contextValue {
+  position: relative;
+  z-index: 1;
   color: var(--meng-alias-fg-primary);
+  font-size: 8.5px;
+  line-height: 1;
+  letter-spacing: -.02em;
+}
+
+.contextTip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 9px);
+  z-index: var(--meng-specific-z-overlay);
+  width: max-content;
+  max-width: 220px;
+  padding: 6px 8px;
+  border: 1px solid var(--meng-alias-border-l1);
+  border-radius: 8px;
+  background: var(--meng-alias-bg-overlay);
+  box-shadow: var(--meng-alias-shadow-md);
+  color: var(--meng-alias-fg-secondary);
   font-size: 10px;
+  line-height: 1.3;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(2px);
+  transition:
+    opacity var(--meng-specific-dur-fast) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-fast) var(--meng-specific-ease);
 }
 
-.contextChev {
-  display: inline-flex;
-  color: var(--meng-alias-fg-muted);
-}
-
-.contextChev svg {
-  width: 10px;
-  height: 10px;
+.context:hover .contextTip,
+.context:focus-visible .contextTip {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .context:disabled {
@@ -233,32 +320,29 @@
 
 .context:hover,
 .context[data-active] {
-  background: var(--meng-alias-bg-hover);
+  border-color: var(--meng-alias-border-l2);
+  background: color-mix(in srgb, var(--meng-alias-bg-surface) 68%, transparent);
+  box-shadow: var(--meng-alias-shadow-sm);
   color: var(--meng-alias-fg-secondary);
+  transform: translateY(-1px);
 }
 
-.contextTrack {
-  width: 34px;
-  height: 3px;
-  border-radius: 2px;
+.context:active:not(:disabled) {
   background: var(--meng-alias-bg-active);
-  overflow: hidden;
+  box-shadow: inset 0 1px 3px color-mix(in srgb, var(--meng-alias-fg-primary) 8%, transparent);
+  transform: translateY(1px) scale(.97);
 }
 
-.contextFill {
-  display: block;
-  height: 100%;
-  background: var(--meng-alias-accent);
-  transition: width 0.2s;
+.context:focus-visible {
+  outline: 2px solid var(--meng-alias-focus-ring);
+  outline-offset: 2px;
 }
 
-/* 快满了才换色。80% 以下都是"正常", 提前变黄会让人以为一直有问题 */
-.context[data-context='high'] .contextFill {
-  background: var(--meng-alias-warning);
+.context[data-context='high'] {
+  border-color: color-mix(in srgb, var(--meng-alias-warning) 42%, var(--meng-alias-border-glass));
 }
 
-.context[data-context='high'] .contextText,
-.context[data-context='high'] .contextLabel {
+.context[data-context='high'] .contextValue {
   color: var(--meng-alias-warning);
 }
 
@@ -547,4 +631,53 @@
 .search:focus {
   border-color: var(--meng-alias-accent);
   background: var(--meng-alias-bg-surface);
+}
+
+
+/* 输入区自身变窄时，低频环境信息逐级收起；输入框永远保留完整宽度。 */
+@container composer-area (max-width: 560px) {
+  .bar {
+    gap: var(--meng-specific-space-1);
+  }
+
+  .group[data-group='env'] [data-chip='workspace'],
+  .group[data-group='env'] .git,
+  .group[data-group='env'] .sep,
+  .group[data-group='model'] [data-chip='effort'] {
+    display: none;
+  }
+
+  .chip {
+    max-width: 150px;
+  }
+
+}
+
+@container composer-area (max-width: 440px) {
+  .group[data-group='env'],
+  .group[data-group='model'] [data-chip='effort'],
+  .context {
+    display: none;
+  }
+
+  .group[data-group='model'] {
+    margin-left: 0;
+  }
+
+  .chip {
+    max-width: 126px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chip,
+  .plus,
+  .context {
+    transform: none;
+  }
+
+  .context:hover,
+  .context:active:not(:disabled) {
+    transform: none;
+  }
 }

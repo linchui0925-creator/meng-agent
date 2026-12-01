@@ -80,6 +80,8 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
 
   const output = tool.status === 'done' ? toolOutputText(tool.output) : ''
   const summary = toolSummary(tool)
+  const runningCommand = tool.status === 'running' && tool.tool === 'bash' ? commandLabel(tool.args) : ''
+  const liveOutput = tool.status === 'running' ? tailLines(tool.progress ?? '', 8) : ''
   /** 完成后统一可折叠；单行结果也可以通过展开查看本次调用参数。 */
   const foldable = tool.status === 'done'
   /** 执行中与拦截态保留现场；完成后默认收起，手动选择优先。 */
@@ -136,6 +138,8 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
         <div className={styles.toolHead}>
           <span className={styles.toolName}>{toolTitle(tool)}</span>
 
+          {runningCommand && <span className={styles.toolSummary}>{runningCommand}</span>}
+
           {tool.status === 'running' && (
             <>
               <Spinner label="工具执行中" />
@@ -179,7 +183,15 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
           偏好设成"默认展开"时 expanded 对多行输出也是常 true, 若按它判,
           args 会跟着常驻 —— 标题已经说了 notes/x.md, 再摆一遍 JSON 是纯噪音
         */}
-        {(tool.status !== 'done' || toggled === true) && tool.args !== undefined && (
+        {tool.status === 'running' && tool.tool === 'bash' ? (
+          <div className={styles.toolLive}>
+            <div className={styles.toolLiveHead}>
+              <span>实时输出</span>
+              <span>最后 8 行</span>
+            </div>
+            <pre className={styles.toolLiveBody}>{liveOutput || '等待输出…'}</pre>
+          </div>
+        ) : (tool.status !== 'done' || toggled === true) && tool.args !== undefined && (
           <pre className={styles.toolArgs}>{JSON.stringify(tool.args, null, 2)}</pre>
         )}
 
@@ -249,6 +261,20 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
  * 只留一位小数: 用户看这个数是判断"要不要点开"，不是要精确到个位。
  * 小于 1 KB 就不带小数 —— "0.4 KB" 比 "412 B" 更难懂。
  */
+function commandLabel(args: unknown): string {
+  if (!args || typeof args !== 'object') return ''
+  const row = args as Record<string, unknown>
+  const description = typeof row.description === 'string' ? row.description.trim() : ''
+  const command = typeof row.command === 'string' ? row.command.replace(/\s+/g, ' ').trim() : ''
+  return description || command
+}
+
+function tailLines(text: string, limit: number): string {
+  if (!text) return ''
+  const lines = text.replace(/\r\n/g, '\n').split('\n')
+  return lines.slice(-limit).join('\n')
+}
+
 function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return ''
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`

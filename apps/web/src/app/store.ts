@@ -44,11 +44,26 @@ function appendEvents(state: ConversationState, incoming: readonly StreamEvent[]
     lastSeq = event.seq
   }
   if (fresh.length === 0) return state
-  const merged = [...state.events, ...fresh]
+  const progressCalls = new Set(fresh.flatMap((event) => event.type === 'tool/progress' ? [callIdOf(event)] : []).filter((id): id is string => id !== undefined))
+  const settledCalls = new Set(fresh.flatMap((event) => event.type === 'tool/completed' || event.type === 'tool/blocked' ? [callIdOf(event)] : []).filter((id): id is string => id !== undefined))
+  const base = progressCalls.size > 0 || settledCalls.size > 0
+    ? state.events.filter((event) => {
+        if (event.type !== 'tool/progress') return true
+        const callId = callIdOf(event)
+        return callId === undefined || (!progressCalls.has(callId) && !settledCalls.has(callId))
+      })
+    : state.events
+  const merged = [...base, ...fresh]
   return {
     events: merged.length > MAX_EVENTS ? merged.slice(-MAX_EVENTS) : merged,
     lastSeq,
   }
+}
+
+function callIdOf(event: StreamEvent): string | undefined {
+  if (!event.payload || typeof event.payload !== 'object') return undefined
+  const callId = (event.payload as { callId?: unknown }).callId
+  return typeof callId === 'string' && callId ? callId : undefined
 }
 
 export const conversationSpec: StoreSpec<ConversationState, ConversationActions> = {

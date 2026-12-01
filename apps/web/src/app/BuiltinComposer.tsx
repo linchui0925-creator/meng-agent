@@ -32,6 +32,7 @@ import { AttachmentStrip } from './AttachmentStrip.tsx'
 import { ComposerBar } from './ComposerBar.tsx'
 import { ComposerPlus } from './ComposerPlus.tsx'
 import { BackgroundCommandDialog } from './BackgroundCommandDialog.tsx'
+import { ComposerGlow } from './ComposerGlow.tsx'
 import { ModelSwitchDialog } from './ModelSwitchDialog.tsx'
 import { ReferencePicker } from './ReferencePicker.tsx'
 import { CheckIcon, CloseIcon, EditIcon, InsertNowIcon, SendIcon, StopIcon } from './icons.tsx'
@@ -263,7 +264,8 @@ export function BuiltinComposer({
           })}
         </div>
       )}
-      <div className={styles.composer}>
+      <div className={styles.composer} data-busy={busy ? '' : undefined}>
+        <ComposerGlow />
         <div className={styles.composerInputRow}>
           <ComposerPlus
             onPickFiles={() => fileInput.current?.click()}
@@ -308,7 +310,6 @@ export function BuiltinComposer({
 
         <div className={styles.composerBottom}>
           {controls !== undefined ? <ComposerBar controls={controls} /> : null}
-          <Slot name="composer.tools" props={{ sessionId, busy, ensureSession }} />
           <button
             type="button"
             className={styles.send}

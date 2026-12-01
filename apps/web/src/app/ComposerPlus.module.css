@@ -8,8 +8,8 @@
   flex: none;
   display: flex;
   align-items: center;
-  /* 和文字首行的光学中心对齐: textarea 的行高比按钮矮，抬 1px 才不显低 */
-  padding-bottom: 1px;
+  /* 行内顶部对齐；上移 1px 抹平按钮边框与文字行高的光学差。 */
+  transform: translateY(-1px);
 }
 
 .btn {
@@ -18,20 +18,37 @@
   width: var(--meng-specific-control-h-sm);
   height: var(--meng-specific-control-h-sm);
   padding: 0;
-  border: 0;
-  border-radius: var(--meng-specific-radius-md);
+  border: 1px solid transparent;
+  border-radius: 9px;
   background: transparent;
   color: var(--meng-alias-fg-muted);
   cursor: pointer;
   transition:
-    background var(--meng-specific-dur-fast) var(--meng-specific-ease),
-    color var(--meng-specific-dur-fast) var(--meng-specific-ease);
+    background var(--meng-specific-dur-base) var(--meng-specific-ease),
+    border-color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    box-shadow var(--meng-specific-dur-base) var(--meng-specific-ease),
+    color var(--meng-specific-dur-base) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-base) var(--meng-specific-ease);
 }
 
 .btn:hover,
 .btn[data-active] {
-  background: var(--meng-alias-bg-hover);
+  border-color: var(--meng-alias-border-l1);
+  background: color-mix(in srgb, var(--meng-alias-bg-surface) 68%, transparent);
+  box-shadow: var(--meng-alias-shadow-sm);
   color: var(--meng-alias-fg-primary);
+  transform: translateY(-1px);
+}
+
+.btn:active {
+  background: var(--meng-alias-bg-active);
+  box-shadow: inset 0 1px 3px color-mix(in srgb, var(--meng-alias-fg-primary) 8%, transparent);
+  transform: translateY(1px) scale(0.94);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--meng-alias-focus-ring);
+  outline-offset: 2px;
 }
 
 .btn svg {
@@ -69,8 +86,19 @@
   cursor: pointer;
 }
 
+.item {
+  transition:
+    background var(--meng-specific-dur-fast) var(--meng-specific-ease),
+    transform var(--meng-specific-dur-fast) var(--meng-specific-ease);
+}
+
 .item:hover:not(:disabled) {
   background: var(--meng-alias-bg-hover);
+}
+
+.item:active:not(:disabled) {
+  background: var(--meng-alias-bg-active);
+  transform: scale(0.985);
 }
 
 .item:focus-visible {
@@ -109,4 +137,12 @@
   color: var(--meng-alias-fg-muted);
   font-size: 10.5px;
   line-height: 1.5;
+}
+
+
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .item {
+    transform: none;
+  }
 }

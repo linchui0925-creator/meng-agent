@@ -38,6 +38,9 @@ export interface ToolCall {
    * 缺 = 这条没落记录（没有 sessionId 的调用不落），不是"记录丢了"。
    */
   recordId?: string
+  /** 当前运行中的临时输出尾部；只存在内存里，完成后由最终输出替代。 */
+  progress?: string
+  progressLossy?: boolean
   /** 截断**之前**的字节数。界面上写"13.6 KB"用 */
   bytes?: number
   /** 事件里的文本被截过。为 true 且 recordId 在，才给"查看完整输出"那个入口 */
@@ -398,6 +401,21 @@ export function project(events: readonly StreamEvent[]): Message[] {
           step.tools.push(tool)
           step.status = 'waiting'
         }
+        break
+      }
+
+      case 'tool/progress': {
+        if (!runId) break
+        const at = byRun.get(runId)
+        const target = at === undefined ? undefined : messages[at]
+        if (!target) break
+        const callId = textOf(payload, 'callId')
+        const call = target.tools.find((item) => item.callId === callId)
+        if (!call) break
+        const progress = field<{ text?: unknown; lossy?: unknown }>(payload, 'progress')
+        if (progress && typeof progress.text === 'string') call.progress = progress.text
+        if (progress?.lossy === true) call.progressLossy = true
+        call.status = 'running'
         break
       }
 

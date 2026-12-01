@@ -27,7 +27,7 @@ const COLOR_PATTERNS = [
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
-    if (name === 'node_modules' || name === 'dist' || name.startsWith('.')) continue
+    if (name === 'node_modules' || name === 'dist' || name === 'release' || name === 'public' || name.startsWith('.')) continue
     const full = join(dir, name)
     const stat = statSync(full)
     if (stat.isDirectory()) walk(full, out)

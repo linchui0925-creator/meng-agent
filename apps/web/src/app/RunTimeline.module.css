@@ -152,3 +152,37 @@
 @media (prefers-reduced-motion: reduce) {
   .older > summary { transition: none; }
 }
+
+/* 样例 B：步骤总结常显，只折叠工具调用和输出。 */
+.run > .head { cursor: default; user-select: text; border-bottom: 1px solid var(--meng-alias-border-l1); }
+.run > .timeline { gap: 1px; padding: 7px 8px 8px; }
+.stepWrap { min-width: 0; }
+.step { padding: 7px 8px; }
+.step + .step { border-top: 1px solid color-mix(in srgb, var(--meng-alias-border-l1) 68%, transparent); }
+.step[data-current] { margin: 3px 0; padding: 10px 11px; }
+.stepHead { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: start; gap: 7px; }
+.stepMark { display: grid; place-items: center; width: 17px; height: 17px; margin-top: 1px; border: 1px solid color-mix(in srgb, var(--meng-alias-positive) 22%, var(--meng-alias-border-l1)); border-radius: 50%; background: color-mix(in srgb, var(--meng-alias-positive-subtle) 58%, transparent); color: var(--meng-alias-positive); font-size: 9px; font-weight: var(--meng-specific-weight-strong); }
+.stepMark[data-live] { border-color: color-mix(in srgb, var(--meng-alias-positive) 40%, var(--meng-alias-border-l1)); background: var(--meng-alias-positive-subtle); box-shadow: 0 0 12px color-mix(in srgb, var(--meng-alias-positive) 18%, transparent); }
+.stepSummaryButton { display: flex; align-items: flex-start; gap: 6px; width: 100%; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: default; }
+.stepSummaryButton[aria-expanded] { cursor: pointer; }
+.stepSummaryButton[aria-expanded]:hover .stepSummary { color: var(--meng-alias-fg-primary); }
+.stepSummary { flex: 1; min-width: 0; overflow: visible; color: var(--meng-alias-fg-secondary); font-size: 10.5px; line-height: 1.55; text-overflow: clip; white-space: normal; }
+.step[data-current] .stepSummary { color: var(--meng-alias-fg-primary); font-size: 11px; }
+.stepHead .chevron { flex: none; margin-top: 1px; color: var(--meng-alias-fg-muted); font-size: 10px; }
+.stepWrap .reasoningBody { margin: 5px 0 2px 25px; }
+.toolFold { margin: 6px 0 1px 25px; overflow: clip; border: 1px solid var(--meng-alias-border-l1); border-radius: 8px; background: color-mix(in srgb, var(--meng-alias-bg-inset) 45%, transparent); }
+.toolFold > summary { display: flex; align-items: center; gap: 6px; min-height: 25px; padding: 3px 7px; color: var(--meng-alias-fg-muted); font-size: 9.5px; list-style: none; cursor: pointer; }
+.toolFold > summary::-webkit-details-marker { display: none; }
+.toolFold > summary:hover { background: var(--meng-alias-bg-hover); }
+.toolFoldMark { display: grid; place-items: center; flex: none; width: 15px; height: 15px; border-radius: 50%; background: var(--meng-alias-bg-hover); color: var(--meng-alias-fg-secondary); font: 8px var(--meng-specific-font-mono); }
+.toolFoldNames { min-width: 0; overflow: hidden; color: var(--meng-alias-fg-secondary); font-family: var(--meng-specific-font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.toolFoldCount, .toolFoldStatus { flex: none; color: var(--meng-alias-fg-muted); }
+.toolFoldStatus { margin-left: auto; }
+.toolFoldBody { padding: 0 7px 7px; border-top: 1px solid var(--meng-alias-border-l1); }
+.toolFoldBody .tools { margin-top: 7px; }
+.step[data-current] .tools { margin-top: 8px; }
+@media (max-width: 600px) {
+  .step { padding-inline: 6px; }
+  .toolFold { margin-left: 0; }
+  .stepWrap .reasoningBody { margin-left: 0; }
+}

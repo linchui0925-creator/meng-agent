@@ -79,8 +79,8 @@
 
   /* 布局 */
   --meng-specific-sidebar-w: 264px;
-  --meng-specific-content-max: 744px;
-  --meng-specific-composer-max: 744px;
+  --meng-specific-content-max: min(1040px, 100%);
+  --meng-specific-composer-max: min(960px, 100%);
   /* 状态面板宽。比侧栏窄一点: 它装的是等宽的 id 与状态词, 不需要 248。
    * 268 = 12 个等宽字符 + 两侧内边距, 刚好装下 "meng-plugin-xx 等依赖" 这一类最长组合 */
   --meng-specific-panel-w: 268px;

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import type { JobRow } from './conversation.ts'
 import styles from './JobTray.module.css'
@@ -38,17 +38,10 @@ export function JobTray({
 }) {
   const running = jobs.filter((job) => job.status === 'running').length
   const failed = jobs.filter((job) => job.status === 'failed').length
-  const previousRunning = useRef(0)
-  const [open, setOpen] = useState(running > 0)
+  const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<string>()
   const [output, setOutput] = useState<JobOutputView>()
   const [error, setError] = useState<string>()
-
-  useEffect(() => {
-    if (running > 0) setOpen(true)
-    else if (previousRunning.current > 0) setOpen(false)
-    previousRunning.current = running
-  }, [running])
 
   /*
    * 查看中的任务还在跑时自动刷新尾部。这里用 full=true：后端走“不消费”的快照，
@@ -81,10 +74,8 @@ export function JobTray({
 
   if (jobs.length === 0) return null
 
-  const lead = jobs.find((job) => job.status === 'running') ?? jobs[0]
-  const leadLabel = lead ? ` · ${friendlyLabel(lead.label)}` : ''
   const summary = running > 0
-    ? `${running} 个任务在后台运行${leadLabel}`
+    ? `${running} 个后台任务进行中`
     : `${jobs.length} 个后台任务已结束${failed > 0 ? `，${failed} 个失败` : ''}`
 
   async function view(job: JobRow): Promise<void> {
@@ -122,8 +113,8 @@ export function JobTray({
       <button type="button" className={styles.head} onClick={() => setOpen((value) => !value)} aria-expanded={open}>
         <span className={styles.live} data-running={running > 0 ? '' : undefined} aria-hidden="true" />
         <strong>{summary}</strong>
-        <span className={styles.hint}>{running > 0 ? '可以继续聊天' : '任务记录留在本会话'}</span>
-        <span className={styles.chevron} aria-hidden="true">{open ? '⌃' : '⌄'}</span>
+        <span className={styles.hint}>{open ? '收起详情' : '点击查看详情'}</span>
+        <span className={styles.chevron} data-open={open ? '' : undefined} aria-hidden="true">⌄</span>
       </button>
 
       {open && (

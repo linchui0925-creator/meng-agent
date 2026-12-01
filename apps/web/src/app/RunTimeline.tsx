@@ -6,8 +6,6 @@ import { Markdown } from './Markdown.tsx'
 import { ToolCard } from './ToolCard.tsx'
 import styles from './RunTimeline.module.css'
 
-const RECENT_STEPS = 3
-
 interface RunTimelineProps {
   message: Message
   autoFold: boolean
@@ -17,48 +15,26 @@ interface RunTimelineProps {
 }
 
 export function RunTimeline({ message, autoFold, readRecord, Slot, onOpenFile }: RunTimelineProps) {
-  const parts = message.steps ?? []
-  const steps = parts.filter((part): part is RunStep => part.kind === 'step')
-  if (steps.length === 0) return null
   const running = message.status === 'streaming'
-  const currentStepId = running ? steps[steps.length - 1]?.id : undefined
-  const recentStepIds = new Set(steps.slice(-RECENT_STEPS).map((step) => step.id))
-  const firstRecentPart = parts.findIndex((part) => part.kind === 'step' && recentStepIds.has(part.id))
-  const splitAt = steps.length > RECENT_STEPS && firstRecentPart >= 0 ? firstRecentPart : 0
-  const olderParts = parts.slice(0, splitAt)
-  const recentParts = parts.slice(splitAt)
+  const parts = message.steps ?? []
+  const lastStep = [...parts].reverse().find((part): part is RunStep => part.kind === 'step')
+  const visible = parts.filter((part) => {
+    if (part.kind === 'marker') return true
+    // 最终回答由正文区展示，不在执行过程里重复一遍。
+    if (!running && part.id === lastStep?.id && part.tools.length === 0) return false
+    return true
+  })
+  if (visible.length === 0) return null
+  const currentStepId = running ? lastStep?.id : undefined
   return (
-    <details className={styles.run} open={running}>
-      <summary className={styles.head}>
+    <section className={styles.run}>
+      <div className={styles.head}>
         <span className={styles.live} data-live={running ? '' : undefined} />
         <span className={styles.headTitle}>执行过程</span>
         <RunElapsed start={message.at} end={running ? undefined : message.finishedAt} live={running} />
-      </summary>
+      </div>
       <div className={styles.timeline}>
-        {olderParts.length > 0 ? (
-          <details className={styles.older}>
-            <summary>
-              <span>更早过程</span>
-              <span className={styles.olderAction}>展开</span>
-            </summary>
-            <div className={styles.olderBody}>
-              {olderParts.map((part) => part.kind === 'marker'
-                ? <RunMarkerRow key={part.id} marker={part} />
-                : (
-                  <RunStepRow
-                    key={part.id}
-                    step={part}
-                    current={false}
-                    autoFold={autoFold}
-                    readRecord={readRecord}
-                    Slot={Slot}
-                    onOpenFile={onOpenFile}
-                  />
-                ))}
-            </div>
-          </details>
-        ) : null}
-        {recentParts.map((part) => part.kind === 'marker'
+        {visible.map((part) => part.kind === 'marker'
           ? <RunMarkerRow key={part.id} marker={part} />
           : (
             <RunStepRow
@@ -72,7 +48,7 @@ export function RunTimeline({ message, autoFold, readRecord, Slot, onOpenFile }:
             />
           ))}
       </div>
-    </details>
+    </section>
   )
 }
 
@@ -85,85 +61,79 @@ function RunStepRow({ step, current, autoFold, readRecord, Slot, onOpenFile }: {
   onOpenFile: (file: ModifiedFile) => void
 }) {
   const files = modifiedFilesOfStep(step)
-  const hasText = step.text.trim() !== ''
-  const hasReasoning = (step.reasoning?.trim() ?? '') !== ''
-  const summary = summaryOf(step)
-  const reasoning = hasReasoning && step.reasoning !== undefined
-    ? <ReasoningRow text={step.reasoning} running={step.status === 'streaming'} />
-    : null
-
-  if (current) {
-    return (
-      <section className={styles.step} data-current="">
-        <div className={styles.currentLabel}><i />{step.status === 'waiting' ? '等待工具' : '正在执行'}</div>
-        {reasoning}
-        {hasText && (
-          <div className={styles.thought}>
-            <Markdown text={step.text} caret={step.status === 'streaming'} />
-          </div>
-        )}
-        {!hasText && !hasReasoning && step.status === 'waiting' && (
-          <div className={styles.thought}>正在调用工具…</div>
-        )}
-        {files.length > 0 && <FileChanges files={files} onOpenFile={onOpenFile} />}
-        {step.tools.length > 0 && <Tools tools={step.tools} autoFold={autoFold} readRecord={readRecord} Slot={Slot} />}
-      </section>
-    )
-  }
+  const runningTools = step.tools.filter((tool) => tool.status === 'running')
+  const settledTools = step.tools.filter((tool) => tool.status !== 'running')
   return (
-    <details className={styles.step} data-status={step.status}>
-      <summary>
-        <span className={styles.stepSummary}>{summary}</span>
-        <span className={styles.chevron}>›</span>
-      </summary>
-      <div className={styles.stepBody}>
-        {reasoning}
-        {hasText && <div className={styles.thought}><Markdown text={step.text} /></div>}
-        {files.length > 0 && <FileChanges files={files} onOpenFile={onOpenFile} />}
-        {step.tools.length > 0 && <Tools tools={step.tools} autoFold={autoFold} readRecord={readRecord} Slot={Slot} />}
-      </div>
-    </details>
+    <section className={styles.step} data-current={current ? '' : undefined} data-status={step.status}>
+      <StepSummary step={step} current={current} />
+      {files.length > 0 && <FileChanges files={files} onOpenFile={onOpenFile} />}
+      {settledTools.length > 0 && (
+        <ToolFold
+          tools={settledTools}
+          autoFold={autoFold}
+          readRecord={readRecord}
+          Slot={Slot}
+        />
+      )}
+      {runningTools.length > 0 && (
+        <Tools tools={runningTools} autoFold={autoFold} readRecord={readRecord} Slot={Slot} />
+      )}
+    </section>
   )
 }
 
-/** 思考块只用一行导航；完整正文点开才渲染，避免流式时不断把会话顶下去。 */
-function ReasoningRow({ text, running }: { text: string; running: boolean }) {
+function StepSummary({ step, current }: { step: RunStep; current: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const summaryRef = useRef<HTMLSpanElement>(null)
-  const summary = running ? latestLine(text) : firstLine(text)
+  const rich = (step.reasoning?.trim() || step.text.trim())
+  const summary = summaryOf(step)
+  const canExpand = rich.length > summary.length || rich.includes('\n')
   useEffect(() => {
     const element = summaryRef.current
-    if (element === null) return
-    element.scrollLeft = running ? element.scrollWidth - element.clientWidth : 0
-  }, [running, summary])
+    if (element === null || !current) return
+    element.scrollTop = element.scrollHeight
+  }, [current, summary])
   return (
-    <div className={styles.reasoningRow} data-running={running ? '' : undefined}>
-      <button
-        type="button"
-        className={styles.reasoningHead}
-        aria-expanded={expanded}
-        onClick={() => setExpanded((value) => !value)}
-      >
-        <span className={styles.reasoningMark} aria-hidden="true">✦</span>
-        <span className={styles.reasoningTitle}>思考</span>
-        <span className={styles.reasoningSeparator} aria-hidden="true" />
-        <span
-          ref={summaryRef}
-          className={styles.reasoningSummary}
-          data-follow-end={running ? '' : undefined}
+    <div className={styles.stepWrap}>
+      <div className={styles.stepHead}>
+        <span className={styles.stepMark} data-live={current ? '' : undefined} aria-hidden="true">{current ? '•' : '✓'}</span>
+        <button
+          type="button"
+          className={styles.stepSummaryButton}
+          aria-expanded={canExpand ? expanded : undefined}
+          onClick={() => canExpand && setExpanded((value) => !value)}
         >
-          {summary || '正在思考…'}
-        </span>
-        <span className={styles.reasoningChevron} aria-hidden="true">{expanded ? '⌃' : '⌄'}</span>
-      </button>
-      {expanded && <pre className={styles.reasoningBody}>{text}</pre>}
+          <span ref={summaryRef} className={styles.stepSummary}>{summary || (current ? '正在处理…' : '已完成这一步')}</span>
+          {canExpand && <span className={styles.chevron}>{expanded ? '⌃' : '⌄'}</span>}
+        </button>
+      </div>
+      {expanded && rich && <pre className={styles.reasoningBody}>{rich}</pre>}
     </div>
   )
 }
 
-function firstLine(text: string): string {
-  const newline = text.indexOf('\n')
-  return newline === -1 ? text : text.slice(0, newline)
+function ToolFold({ tools, autoFold, readRecord, Slot }: {
+  tools: ToolCall[]
+  autoFold: boolean
+  readRecord?: (recordId: string) => Promise<ToolRecord>
+  Slot: SlotComponent
+}) {
+  const names = [...new Set(tools.map((tool) => toolTitle(tool)))].join(' · ')
+  const running = tools.some((tool) => tool.status === 'running')
+  return (
+    <details className={styles.toolFold}>
+      <summary>
+        <span className={styles.toolFoldMark}>{tools[0]?.tool.charAt(0).toUpperCase() ?? 'T'}</span>
+        <span className={styles.toolFoldNames}>{names}</span>
+        <span className={styles.toolFoldCount}>{tools.length} 个工具</span>
+        <span className={styles.toolFoldStatus}>{running ? '运行中' : '已完成'}</span>
+        <span className={styles.chevron}>›</span>
+      </summary>
+      <div className={styles.toolFoldBody}>
+        <Tools tools={tools} autoFold={autoFold} readRecord={readRecord} Slot={Slot} />
+      </div>
+    </details>
+  )
 }
 
 function latestLine(text: string): string {
@@ -172,9 +142,14 @@ function latestLine(text: string): string {
   return newline === -1 ? visible : visible.slice(newline + 1)
 }
 
+function firstLine(text: string): string {
+  const newline = text.indexOf('\n')
+  return newline === -1 ? text : text.slice(0, newline)
+}
+
 function summaryOf(step: RunStep): string {
   const text = (step.text.trim() || step.reasoning?.trim() || '').replace(/\s+/g, ' ')
-  if (text) return text.slice(0, 120)
+  if (text) return step.status === 'streaming' ? text.slice(-120) : text.slice(0, 120)
   const tool = step.tools.at(-1)
   if (tool) {
     const title = toolTitle(tool)

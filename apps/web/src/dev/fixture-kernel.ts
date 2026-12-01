@@ -210,7 +210,8 @@ function script(name: FixtureName, sessionId: string, runId: string): Draft[] {
           truncated: true,
         },
       },
-      { type: 'tool/called', sessionId, runId, payload: { callId: `${runId}-b`, tool: 'bash', args: { command: 'grep -rn "session.append" packages/' } } },
+      { type: 'tool/called', sessionId, runId, payload: { callId: `${runId}-b`, tool: 'bash', args: { command: 'grep -rn "session.append" packages/', description: '搜索会话写入点' } } },
+      { type: 'tool/progress', sessionId, runId, payload: { callId: `${runId}-b`, tool: 'bash', progress: { text: 'packages/session/src/index.ts:168\npackages/session/src/index.ts:189' } } },
       { type: 'tool/completed', sessionId, runId, payload: { callId: `${runId}-b`, tool: 'bash', result: bashOut } },
       { type: 'tool/called', sessionId, runId, payload: { callId: `${runId}-w`, tool: 'write', args: { file_path: 'notes/x.md' } } },
       { type: 'tool/completed', sessionId, runId, payload: { callId: `${runId}-w`, tool: 'write', result: '已创建 notes/x.md (128 字节)' } },
@@ -581,6 +582,12 @@ export function createFixtureKernel(name: FixtureName, options: FixtureOptions =
     'llm.deepseek.baseURL': 'https://api.deepseek.com',
     'llm.deepseek.models': ['deepseek-chat', 'deepseek-reasoner'],
   }
+
+  const fixtureDocs = [
+    { id: 'system', label: '系统提示词', filename: 'system.md', sourcePath: '/fixture/prompts/system.md', content: '你是梦，一个在用户工作区中工作的编程智能体。', enabled: true, switchable: false, source: 'file' },
+    { id: 'user', label: '身份与偏好', filename: 'user.md', sourcePath: '/fixture/prompts/user.md', content: '', enabled: false, switchable: true, source: 'file' },
+    { id: 'agent', label: '项目规范', filename: 'agent.md', sourcePath: '/fixture/workspace/agent.md', content: '# 项目规范\n', enabled: false, switchable: true, source: 'file' },
+  ] as Array<{ id: string; label: string; filename: string; sourcePath: string; content: string; enabled: boolean; switchable: boolean; source: string }>
 
   /** 当前值: 写过的从 settings 来, 没写过的回落默认 */
   const val = <T>(key: string, fallback: T): T => (key in settings ? (settings[key] as T) : fallback)
@@ -1771,6 +1778,29 @@ export function createFixtureKernel(name: FixtureName, options: FixtureOptions =
           if (!ref) throw new Error('fixture: credential.unset 缺 ref')
           env.delete(ref)
           return { ref, present: false }
+        }
+
+        case 'prompt.docs.list':
+          return {
+            maxBytes: 65536,
+            workspace: String(val('sandbox.root', '.')),
+            docs: fixtureDocs.map((doc) => ({ ...doc, path: doc.sourcePath, bytes: new TextEncoder().encode(doc.content).length })),
+          }
+
+        case 'prompt.docs.save': {
+          const { id, content } = (payload ?? {}) as { id?: string; content?: string }
+          const doc = fixtureDocs.find((item) => item.id === id)
+          if (!doc || typeof content !== 'string') throw new Error('fixture: prompt.docs.save 缺 id 或 content')
+          doc.content = content
+          return { ...doc, path: doc.sourcePath, bytes: new TextEncoder().encode(content).length }
+        }
+
+        case 'prompt.docs.toggle': {
+          const { id, enabled } = (payload ?? {}) as { id?: string; enabled?: boolean }
+          const doc = fixtureDocs.find((item) => item.id === id)
+          if (!doc || doc.id === 'system') throw new Error('fixture: system.md 不能关闭')
+          doc.enabled = enabled === true
+          return { ...doc, path: doc.sourcePath, bytes: new TextEncoder().encode(doc.content).length }
         }
 
         case 'config.list':
