@@ -3,13 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "运行时任务交付模式分流：简答、小改、多步与长期任务",
+  "description": "任务交付模式的轻量提示：服务于界面和指标，不强制工作流",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
     "./package.json": "./package.json"
   },
-  "files": ["src", "meng.patch.yml"],
+  "files": [
+    "src",
+    "meng.patch.yml"
+  ],
   "scripts": {
     "test": "node --experimental-strip-types test/task-router.ts"
   },

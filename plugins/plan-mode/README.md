@@ -1,7 +1,8 @@
-# Plan 模式
+# Plan Mode
 
-先在当前工作区调研并提交方案，用户批准后才退出 Plan 模式并开始执行。
+Plan mode shows the plan before execution. The user enters it with the plan control or explicitly asks for a plan.
 
-- `enter_plan_mode`：进入只规划状态。
-- `exit_plan_mode`：提交完整方案，等待用户批准。
-- 前端通过 `composer.actions` 提供 Plan 开关，通过 `conversation.plan` 展示方案状态。
+- `enter_plan_mode`: model-initiated entry requires user confirmation before changing mode.
+- `exit_plan_mode`: submit the complete plan for approval. Do not request approval in normal text.
+- While active, only read-only tools and the plan submission are allowed.
+- A complete plan covers context, goal, files, reuse, steps, verification, and assumptions.

@@ -1,3 +1,5 @@
 # Todo
 
-模型通过 `todo_write` 维护整份待办清单。每次写入都会追加 `todo/write` 会话事件，前端在对话顶部显示当前进度。
+`todo_write` creates or replaces the task list for the current session.
+
+Todo is an optional organization tool. Use it when a visible checklist helps with multi-step work; simple tasks can proceed without it. Each item needs `content` and `status`. `acceptance`, `evidence`, and the structured `plan` are optional notes.

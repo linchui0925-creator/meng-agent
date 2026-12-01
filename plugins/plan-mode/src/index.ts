@@ -37,6 +37,20 @@ function appendMode(session: SessionService, sessionId: string, active: boolean)
   session.append(sessionId, 'plan/mode', { active })
 }
 
+const EXPLICIT_PLAN_REQUEST_RE = /先.{0,8}(方案|计划|规划)|先规划|先调研|plan\s*mode|只出方案|(?:^|\s)\/plan(?:\s|$)/i
+
+/** 用户在本轮已经明确要方案时，就是进入计划模式的确认，不再重复弹窗。 */
+function explicitPlanRequest(session: SessionService, sessionId: string): boolean {
+  const events = session.read(sessionId)
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event?.type !== 'turn/started') continue
+    const text = (event.data as { text?: unknown }).text
+    return typeof text === 'string' && EXPLICIT_PLAN_REQUEST_RE.test(text)
+  }
+  return false
+}
+
 export function apply(ctx: Ctx): Disposer {
   const session = ctx.get<SessionService>('session')
   const tools = ctx.get<ToolService>('tools')
@@ -59,12 +73,35 @@ export function apply(ctx: Ctx): Disposer {
   offs.push(tools.register({
     name: 'enter_plan_mode',
     group: 'plan',
-    description: '进入 Plan 模式。明确要求先规划、先出方案，或用户消息以 /plan 开头时先调用它；进入后只调研，不修改文件。',
+    description: 'Enter plan mode when the user asks to plan first or uses /plan. Ask for confirmation before entering on your own. Read-only until the plan is approved.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     mutates: true,
-    handler(_args, _ctx, call) {
+    async handler(_args, _ctx, call) {
       const sessionId = call?.sessionId
       if (!sessionId) return { ok: false, text: '', error: '缺少会话归属' }
+      if (planOf(session, sessionId).active) {
+        return { ok: true, text: '当前已经在 Plan 模式，只做只读调研并提交完整方案。' }
+      }
+      if (!explicitPlanRequest(session, sessionId)) {
+        const resolution = await questions.ask({
+          kind: 'approval',
+          title: '进入计划模式',
+          body: '进入后只能调研和制定方案，不能修改文件；提交方案后还需要你批准才能执行。',
+          choices: [
+            { key: 'approve', label: '进入计划模式', description: '先调研并提交方案，批准前不改文件' },
+            { key: 'deny', label: '保持当前模式', description: '不进入计划模式' },
+          ],
+          toolName: 'enter_plan_mode',
+          callId: call?.id,
+          sessionId,
+          runId: call?.runId,
+          signal: call?.signal,
+        })
+        if (resolution.outcome === 'timeout') return { ok: false, text: '', error: '进入计划模式确认超时，未切换模式' }
+        if (resolution.outcome === 'aborted') return { ok: false, text: '', error: '进入计划模式确认被中止，未切换模式' }
+        if (resolution.outcome === 'failed') return { ok: false, text: '', error: `进入计划模式确认失败: ${resolution.error ?? '未知错误'}` }
+        if (resolution.outcome !== 'approved') return { ok: false, text: '', error: '用户未批准进入计划模式' }
+      }
       appendMode(session, sessionId, true)
       return {
         ok: true,
@@ -76,7 +113,7 @@ export function apply(ctx: Ctx): Disposer {
   offs.push(tools.register({
     name: 'exit_plan_mode',
     group: 'plan',
-    description: '提交完整实施计划并请求用户批准。计划必须包含目标、成功标准、涉及文件/模块、步骤、测试与验收、风险和假设。',
+    description: 'Present the complete plan for approval. Use only in plan mode. The plan must cover the goal, files, reuse, steps, verification, and assumptions.',
     parameters: {
       type: 'object',
       properties: {
@@ -110,7 +147,7 @@ export function apply(ctx: Ctx): Disposer {
       if (resolution.outcome === 'approved' || resolution.answer === 'approve') {
         appendMode(session, sessionId, false)
         session.append(sessionId, 'plan/submitted', { plan })
-        return { ok: true, text: '计划已获用户批准。现在可以按计划执行；每完成一个阶段要验证结果，不重新调研已经确认的事实。' }
+        return { ok: true, text: 'Plan approved. Execute it step by step and verify each step.' }
       }
       if (resolution.outcome === 'timeout') return { ok: false, text: '', error: '计划审批超时，仍在 Plan 模式' }
       if (resolution.outcome === 'aborted') return { ok: false, text: '', error: '计划审批被中止，仍在 Plan 模式' }
@@ -125,12 +162,13 @@ export function apply(ctx: Ctx): Disposer {
     render: (_ctx, input) => {
       if (!input?.sessionId || !planOf(session, input.sessionId).active) return ''
       return [
-        '你当前处于 Plan 模式。',
-        '目标是把实施计划做完整并提交用户审批，不是开始实现。',
-        '只做只读调研、搜索、分析和不会改文件的检查；不要写文件、改配置、运行会改文件的命令或提交代码。',
-        '优先沿用现有结构和能力，不发明第二套机制。',
-        '计划必须包含：目标与成功标准；受影响的文件/模块；按子系统分组的改动；公共接口、数据和事件变化；失败模式与边界；测试和验收步骤；明确假设。',
-        '调研完成且方案可执行时，调用 exit_plan_mode，把完整 Markdown 计划作为唯一参数。不要用普通回复代替计划提交。',
+        'Plan mode is active. The user does not want execution yet.',
+        'Do not edit files, change config, run mutating commands, or commit.',
+        'Explore first with read, grep, and glob. Reuse existing functions and patterns.',
+        'Resolve discoverable facts by inspection. Ask the user only about user-owned choices or material ambiguity that inspection cannot answer.',
+        'Start with a short plan outline, then refine it as you learn. Do not explore exhaustively before asking the user.',
+        'A complete plan covers the context, goal and success criteria, files to change, existing code to reuse, implementation steps, verification, and assumptions.',
+        'When ready, call exit_plan_mode with the complete plan. Do not request approval in a normal reply.',
       ].join('\n')
     },
   }))
