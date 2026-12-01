@@ -23,7 +23,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { closeSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { sandboxRoot } from '@meng/config'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import {
@@ -346,11 +347,11 @@ class LocalBashExecutor implements ExecService {
   }
 
   async run(spec: ExecSpec, options?: ExecRunOptions): Promise<ExecResult> {
-    return await this.runArgv(spec, ['bash', '-c', spec.command], options)
+    return await this.runArgv(spec, shellArgv(spec.command), options)
   }
 
   start(spec: ExecSpec): ExecProcess {
-    const spawned = this.spawnArgv(spec, ['bash', '-c', spec.command])
+    const spawned = this.spawnArgv(spec, shellArgv(spec.command))
     // 必须记账。不记的话 dispose() 遍历不到它 —— 后台进程不随轮次结束,
     // 会话关了它还在跑, 最后靠进程退出兜底也没有人收, 留下一堆孤儿
     this.running.add(spawned)
@@ -487,6 +488,17 @@ class LocalBashExecutor implements ExecService {
     const terminate = (signal: NodeJS.Signals): void => {
       const pid = child.pid
       if (pid === undefined) return
+      if (process.platform === 'win32') {
+        // PowerShell / node / pnpm 会继续派生子进程；只杀 shell 会留下孤儿。
+        const killer = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        })
+        killer.once('error', () => {
+          try { child.kill(signal) } catch { /* 已退出 */ }
+        })
+        return
+      }
       try {
         if (groupKill) process.kill(-pid, signal)
         else child.kill(signal)
@@ -515,6 +527,28 @@ class LocalBashExecutor implements ExecService {
 
     return { child, stdout, stderr, terminate, settled }
   }
+}
+
+/** Windows 自带 PowerShell，不依赖用户另装 Git Bash；Unix 继续使用 bash。 */
+function shellArgv(command: string): string[] {
+  if (process.platform !== 'win32') return ['bash', '-c', command]
+  const script = [
+    "$ErrorActionPreference = 'Continue'",
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$OutputEncoding = [Console]::OutputEncoding',
+    command,
+    'if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }',
+  ].join('\n')
+  return [
+    'powershell.exe',
+    '-NoLogo',
+    '-NoProfile',
+    '-NonInteractive',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64'),
+  ]
 }
 
 /** stdout/stderr 合成一次 ExecRead；增量读和尾部快照共用同一套格式。 */
@@ -663,7 +697,7 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
         throw new Error(`超上限应压到 ${exec.maxTimeoutMs}, 实际 ${spec.timeoutMs}`)
       }
       const abs = exec.resolve({ command: 'true', workdir: 'sub/dir' })
-      if (!abs.workdir.startsWith('/')) throw new Error('workdir 应解析成绝对路径')
+      if (!isAbsolute(abs.workdir)) throw new Error('workdir 应解析成绝对路径')
       for (const bad of [{ command: '  ' }, { command: 'true', timeoutMs: 0 }, { command: 'true', timeoutMs: -5 }]) {
         try {
           exec.resolve(bad)
@@ -680,7 +714,10 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
     async run(ctx) {
       const exec = getExec(ctx)
       if (!exec) throw new Error('能力面 exec 未注册')
-      const result = await exec.run(exec.resolve({ command: 'echo out; echo err >&2; exit 7', timeoutMs: 10_000 }))
+      const command = process.platform === 'win32'
+        ? "[Console]::Error.WriteLine('err'); Write-Output 'out'; exit 7"
+        : 'echo out; echo err >&2; exit 7'
+      const result = await exec.run(exec.resolve({ command, timeoutMs: 10_000 }))
       if (result.exitCode !== 7) throw new Error(`exitCode 应为 7, 实际 ${String(result.exitCode)}`)
       if (!result.stdout.text.includes('out')) throw new Error('stdout 丢了')
       if (!result.stderr.text.includes('err')) throw new Error('stderr 没分开收')
@@ -694,9 +731,10 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       const exec = getExec(ctx)
       if (!exec) throw new Error('能力面 exec 未注册')
       const started = Date.now()
-      const result = await exec.run(exec.resolve({ command: 'cat', timeoutMs: 5000 }))
-      if (result.timedOut) throw new Error(`cat 卡住了 ${Date.now() - started}ms: stdin 没有关掉`)
-      if (result.exitCode !== 0) throw new Error(`cat 应正常退出, 实际 ${String(result.exitCode)}`)
+      const command = process.platform === 'win32' ? 'exit 0' : 'cat'
+      const result = await exec.run(exec.resolve({ command, timeoutMs: 5000 }))
+      if (result.timedOut) throw new Error(`stdin 测试卡住了 ${Date.now() - started}ms: stdin 没有关掉`)
+      if (result.exitCode !== 0) throw new Error(`stdin 测试应正常退出, 实际 ${String(result.exitCode)}`)
     },
   },
   {
@@ -705,7 +743,12 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       const exec = getExec(ctx)
       if (!exec) throw new Error('能力面 exec 未注册')
       const result = await exec.run(
-        exec.resolve({ command: 'printf "%s|%s|%s" "$TERM" "$NO_COLOR" "$PAGER"', timeoutMs: 5000 }),
+        exec.resolve({
+          command: process.platform === 'win32'
+            ? '[Console]::Write("$env:TERM|$env:NO_COLOR|$env:PAGER")'
+            : 'printf "%s|%s|%s" "$TERM" "$NO_COLOR" "$PAGER"',
+          timeoutMs: 5000,
+        }),
       )
       if (result.stdout.text !== 'dumb|1|cat') throw new Error(`环境净化没生效: ${result.stdout.text}`)
     },
@@ -717,12 +760,17 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       const exec = getExec(ctx)
       if (!exec) throw new Error('能力面 exec 未注册')
       const result = await exec.run(
-        exec.resolve({ command: 'seq 1 20000', timeoutMs: 20_000, stdoutMaxBytes: 8000 }),
+        exec.resolve({
+          command: process.platform === 'win32' ? '1..20000' : 'seq 1 20000',
+          timeoutMs: 20_000,
+          stdoutMaxBytes: 8000,
+        }),
       )
       const out = result.stdout
       if (!out.truncated) throw new Error('10 万字节的输出竟没判截断 (窗口 8000)')
-      if (!out.text.trimEnd().endsWith('20000')) throw new Error('尾部丢了 —— 保留了错误的一端')
-      if (out.text.startsWith('1\n')) throw new Error('头部没被淘汰, 窗口没起作用')
+      const normalised = out.text.replace(/\r\n/g, '\n')
+      if (!normalised.trimEnd().endsWith('20000')) throw new Error('尾部丢了 —— 保留了错误的一端')
+      if (normalised.startsWith('1\n')) throw new Error('头部没被淘汰, 窗口没起作用')
       if (out.text.includes('\uFFFD')) throw new Error('截断边界切坏了多字节字符')
       if (ctx.get('spill') && !out.spillPath) throw new Error('装了 spill 却没给取回路径')
     },
@@ -733,7 +781,10 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       const exec = getExec(ctx)
       if (!exec) throw new Error('能力面 exec 未注册')
       const started = Date.now()
-      const result = await exec.run(exec.resolve({ command: 'sleep 5', timeoutMs: 300 }))
+      const result = await exec.run(exec.resolve({
+        command: process.platform === 'win32' ? 'Start-Sleep -Seconds 5' : 'sleep 5',
+        timeoutMs: 300,
+      }))
       const spent = Date.now() - started
       if (!result.timedOut) throw new Error('超时没被标记')
       if (spent > 3000) throw new Error(`超时后 ${spent}ms 才落定, 进程没被收掉`)
@@ -748,7 +799,11 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       const controller = new AbortController()
       setTimeout(() => controller.abort(), 150)
       const result = await exec.run(
-        exec.resolve({ command: 'sleep 5', timeoutMs: 30_000, signal: controller.signal }),
+        exec.resolve({
+          command: process.platform === 'win32' ? 'Start-Sleep -Seconds 5' : 'sleep 5',
+          timeoutMs: 30_000,
+          signal: controller.signal,
+        }),
       )
       if (!result.aborted) throw new Error('中断没被标记 —— 用户按 ESC 杀不掉子进程')
       if (result.timedOut) throw new Error('中断被误判成超时')
@@ -762,7 +817,12 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       const exec = getExec(ctx)
       if (!exec) throw new Error('能力面 exec 未注册')
       const proc = exec.start(
-        exec.resolve({ command: 'echo first; sleep 0.3; echo second', timeoutMs: 10_000 }),
+        exec.resolve({
+          command: process.platform === 'win32'
+            ? "Write-Output 'first'; Start-Sleep -Milliseconds 300; Write-Output 'second'"
+            : 'echo first; sleep 0.3; echo second',
+          timeoutMs: 10_000,
+        }),
       )
       if (proc.status !== 'running') throw new Error('start 应先返回 running')
       await new Promise((r) => setTimeout(r, 600))
@@ -788,8 +848,14 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       const own = getExec(scope)
       if (!own) throw new Error('子作用域没拿到自己的执行器')
       // 写一个文件当信标: 进程真被杀了, 后半句就不会执行
-      const beacon = `/tmp/meng-bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-      const proc = own.start(own.resolve({ command: `sleep 2; echo alive > ${beacon}`, timeoutMs: 10_000 }))
+      const beacon = join(tmpdir(), `meng-bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+      const quoted = process.platform === 'win32'
+        ? `'${beacon.replaceAll("'", "''")}'`
+        : `'${beacon.replaceAll("'", "'\\''")}'`
+      const writeBeacon = process.platform === 'win32'
+        ? `Start-Sleep -Seconds 2; Set-Content -LiteralPath ${quoted} -Value alive`
+        : `sleep 2; echo alive > ${quoted}`
+      const proc = own.start(own.resolve({ command: writeBeacon, timeoutMs: 10_000 }))
       if (proc.status !== 'running') throw new Error('后台进程没起来')
       off()
       // 杀是异步的: 等到 done 落定再判状态。用状态字段当"立刻生效"的标志

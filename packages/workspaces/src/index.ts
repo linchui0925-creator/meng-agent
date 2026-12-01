@@ -58,9 +58,9 @@ export interface WorkspaceStore {
 export function normalizePath(input: string): string {
   const raw = input.trim()
   if (!raw) throw new Error('路径不能为空')
-  const home = process.env['HOME'] ?? ''
+  const home = process.env['HOME'] ?? process.env['USERPROFILE'] ?? ''
   if (raw === '~' && home) return home
-  if (raw.startsWith('~/') && home) return resolve(join(home, raw.slice(2)))
+  if ((raw.startsWith('~/') || raw.startsWith('~\\')) && home) return resolve(join(home, raw.slice(2)))
   return resolve(raw)
 }
 

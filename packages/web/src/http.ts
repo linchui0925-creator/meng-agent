@@ -10,7 +10,7 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
-import { extname, join, normalize, resolve } from 'node:path'
+import { extname, isAbsolute, join, relative, resolve, sep, posix } from 'node:path'
 
 export interface RouteCtx {
   req: IncomingMessage
@@ -76,7 +76,7 @@ export function createHttpApp(): HttpApp {
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
     const method = (req.method ?? 'GET').toUpperCase()
-    const path = normalize(url.pathname).replace(/\/$/, '') || '/'
+    const path = normalizeUrlPath(url.pathname)
 
     const exact = routes.get(`${method} ${path}`)
     if (exact) {
@@ -109,10 +109,12 @@ export function createHttpApp(): HttpApp {
   }
 
   async function serveStatic(res: ServerResponse, dir: string, prefix: string, path: string): Promise<void> {
-    const rel = prefix === '/' ? (path === '/' ? '/index.html' : path.slice(1)) : (path === prefix ? '/index.html' : path.slice(prefix.length))
-    // 防目录穿越: normalize 后必须仍在 dir 内
-    const target = resolve(join(dir, rel))
-    if (!target.startsWith(resolve(dir))) throw new HttpError('bad-request', '路径越界', 400)
+    const rel = prefix === '/' ? (path === '/' ? 'index.html' : path.slice(1)) : (path === prefix ? 'index.html' : path.slice(prefix.length + 1))
+    // 防目录穿越: 解析后的目标必须仍在静态根目录内。
+    const root = resolve(dir)
+    const target = resolve(join(root, rel))
+    const inside = relative(root, target)
+    if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new HttpError('bad-request', '路径越界', 400)
 
     try {
       const info = await stat(target)
@@ -138,7 +140,7 @@ export function createHttpApp(): HttpApp {
       return () => routes.delete(key)
     },
     prefix(method, prefix, fn) {
-      const normalized = normalize(prefix).replace(/\/$/, '') || '/'
+      const normalized = normalizeUrlPath(prefix)
       const item = { method: method.toUpperCase(), prefix: normalized, fn }
       if (prefixes.some((row) => row.method === item.method && row.prefix === item.prefix)) {
         throw new Error(`前缀路由重复: ${item.method} ${item.prefix}`)
@@ -150,7 +152,7 @@ export function createHttpApp(): HttpApp {
       }
     },
     static(prefix, dir) {
-      const item = { prefix: prefix === '/' ? '/' : prefix.replace(/\/$/, ''), dir }
+      const item = { prefix: normalizeUrlPath(prefix), dir }
       statics.push(item)
       return () => {
         const index = statics.indexOf(item)
@@ -174,6 +176,12 @@ export function createHttpApp(): HttpApp {
       })
     },
   }
+}
+
+/** URL 路径永远使用 `/`，不能跟随当前操作系统的目录分隔符。 */
+export function normalizeUrlPath(value: string): string {
+  const normalized = posix.normalize(value || '/')
+  return normalized === '/' ? '/' : normalized.replace(/\/+$/, '') || '/'
 }
 
 export function json(res: ServerResponse, status: number, value: unknown): void {

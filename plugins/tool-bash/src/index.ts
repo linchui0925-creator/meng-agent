@@ -38,7 +38,7 @@
  */
 
 import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { sandboxRoot } from '@meng/config'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import {
@@ -192,8 +192,9 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     const root = workspace ? resolve(workspace) : sandboxRoot(ctx)
     const raw = String(input ?? '')
     if (!raw) return root
-    const abs = resolveRoot(raw, root)
-    if (!outside && abs !== root && !abs.startsWith(`${root}/`)) {
+    const abs = resolve(root, raw)
+    const inside = relative(root, abs)
+    if (!outside && (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside))) {
       throw new Error(`workdir 越界: ${raw} 不在工作区内`)
     }
     return abs
@@ -221,10 +222,12 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     }
   }
 
+  const shellLabel = process.platform === 'win32' ? 'Windows PowerShell' : 'bash'
   const def: ToolDef = {
     name: 'bash',
     description:
-      `在工作区内执行 shell 命令, 默认 ${defaultTimeoutMs / 1000}s 超时。` +
+      `在工作区内执行 ${shellLabel} 命令, 默认 ${defaultTimeoutMs / 1000}s 超时。` +
+      (process.platform === 'win32' ? '请使用 PowerShell 语法，不要依赖 bash 专有写法。' : '') +
       'description 必填 (5-10 个词, 说清楚这条命令做什么); 需要越过工作区写权限时, ' +
       'sandbox_permissions 与 justification 必须成对申报。非零退出是正常结果 (会标 [exit code: N]), ' +
       '不是失败 —— 只有命令起不来或被中止才算失败' +
@@ -309,9 +312,9 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
         return ok(render(result))
       } catch (err) {
         if (err instanceof ExecError && err.code === EXEC_CODE.SPAWN_FAILED) {
-          return fail(`bash 起不来: ${err.message}`)
+          return fail(`${shellLabel} 起不来: ${err.message}`)
         }
-        return fail(`bash 执行失败: ${errText(err)}`)
+        return fail(`${shellLabel} 执行失败: ${errText(err)}`)
       }
     },
   }
@@ -320,22 +323,12 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const offPrompt = ctx.effect(() => prompt.section({
     id: 'tool:bash',
     order: 105,
-    render: () => 'bash 只用于运行命令、测试、构建和 Git；不要用 bash 做 ls/cat/grep/find/sed/head/tail 文件探索。',
+    render: () => `${shellLabel} 只用于运行命令、测试、构建和 Git；不要用它做文件探索。`,
   }))
   return () => {
     off()
     offPrompt()
   }
-}
-
-/**
- * 把模型给的一个路径解析到工作区内 —— **注意这个和 `@meng/config` 的
- * `resolveRoot(scope)` 不是一回事**, 只是名字撞了:
- * 那个回答"工作区在哪", 这个回答"这条相对路径落在工作区的哪"。
- * 前者本文件用的是 `sandboxRoot(ctx)`。
- */
-function resolveRoot(input: string, base?: string): string {
-  return posix(resolve(base ?? '.', input))
 }
 
 /** 中文描述通常没有空格，不能只按英文单词数判断“说清楚了没有”。 */
@@ -358,10 +351,6 @@ function exitDetail(result: ExecResult): string {
   if (result.signal) return `被信号 ${result.signal} 终止`
   if (typeof result.exitCode === 'number' && result.exitCode !== 0) return `exit code: ${result.exitCode}`
   return 'exit code: 0'
-}
-
-function posix(p: string): string {
-  return p.split('\\').join('/')
 }
 
 function tailProgress(text: string): string {
@@ -403,7 +392,9 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
     id: 'nonzero-exit-is-not-an-error',
     async run(ctx) {
       const result = await callBash(ctx, {
-        command: 'echo found; echo warn >&2; exit 7',
+        command: process.platform === 'win32'
+          ? "[Console]::Error.WriteLine('warn'); Write-Output 'found'; exit 7"
+          : 'echo found; echo warn >&2; exit 7',
         description: 'verify nonzero exit renders as result',
       })
       if (!result.ok) throw new Error(`非零退出被当成失败了: ${result.error ?? ''}`)
@@ -415,7 +406,10 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
   {
     id: 'success-has-no-error-marker',
     async run(ctx) {
-      const result = await callBash(ctx, { command: 'echo hello', description: 'verify clean exit' })
+      const result = await callBash(ctx, {
+        command: process.platform === 'win32' ? "Write-Output 'hello'" : 'echo hello',
+        description: 'verify clean exit',
+      })
       if (!result.ok) throw new Error(`干净退出竟失败: ${result.error ?? ''}`)
       if (result.text.trim() !== 'hello') throw new Error(`正文不干净: ${JSON.stringify(result.text)}`)
       if (result.text.includes('[exit code:')) throw new Error('exit 0 不该打退出码标记')
@@ -426,7 +420,9 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
     id: 'timeout-is-reported-not-failed',
     async run(ctx) {
       const result = await callBash(ctx, {
-        command: 'echo partial; sleep 5',
+        command: process.platform === 'win32'
+          ? "Write-Output 'partial'; Start-Sleep -Seconds 5"
+          : 'echo partial; sleep 5',
         description: 'verify timeout keeps partial output',
         timeoutMs: 400,
       })
@@ -446,7 +442,10 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
       const result = await tools.call({
         id: 'inv-abort',
         name: 'bash',
-        args: { command: 'sleep 5', description: 'verify abort kills child' },
+        args: {
+          command: process.platform === 'win32' ? 'Start-Sleep -Seconds 5' : 'sleep 5',
+          description: 'verify abort kills child',
+        },
         signal: controller.signal,
       })
       if (result.ok) throw new Error('被中止竟算成功')
@@ -458,7 +457,7 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
     id: 'truncation-keeps-the-tail',
     async run(ctx) {
       const result = await callBash(ctx, {
-        command: 'seq 1 20000',
+        command: process.platform === 'win32' ? '1..20000' : 'seq 1 20000',
         description: 'verify tail is kept on truncation',
         timeoutMs: 30_000,
       })
@@ -466,7 +465,8 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
       const at = result.text.indexOf('已截断')
       if (at < 0) throw new Error('大输出没标截断')
       // 尾部必须在**正文里**活着。标记排在正文之后, 所以不能拿 endsWith 判
-      const tailAt = result.text.indexOf('19999\n20000')
+      const normalized = result.text.replace(/\r\n/g, '\n')
+      const tailAt = normalized.indexOf('19999\n20000')
       if (tailAt < 0) throw new Error('尾部丢了 —— 保留了错误的一端')
       if (at < tailAt) throw new Error('截断标记竟排在正文前面')
       if (result.text.includes('全量无法取回')) throw new Error('装了 spill, 却说取不回全量')
@@ -478,7 +478,9 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
     id: 'env-is-sanitised',
     async run(ctx) {
       const result = await callBash(ctx, {
-        command: 'printf "%s|%s" "$TERM" "$NO_COLOR"',
+        command: process.platform === 'win32'
+          ? '[Console]::Write("$env:TERM|$env:NO_COLOR")'
+          : 'printf "%s|%s" "$TERM" "$NO_COLOR"',
         description: 'verify sanitised env',
       })
       if (!result.ok) throw new Error(`失败: ${result.error ?? ''}`)
@@ -513,7 +515,11 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
       // 开发仓库里有 packages/，打包后的桌面应用没有；自检只验证相对 workdir
       // 不越界，不假设某个固定目录一定存在。
       const workdir = ['packages', 'plugins', 'apps'].find((dir) => existsSync(resolve(process.cwd(), dir))) ?? '.'
-      const inside = await callBash(ctx, { command: 'true', description: 'verify relative workdir', workdir })
+      const inside = await callBash(ctx, {
+        command: process.platform === 'win32' ? 'exit 0' : 'true',
+        description: 'verify relative workdir',
+        workdir,
+      })
       if (!inside.ok) throw new Error(`工作区内的相对 workdir 被拒: ${inside.error ?? ''}`)
     },
   },
@@ -523,7 +529,9 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
     async run(ctx) {
       const owner = { sessionId: 'inv-bash' }
       const started = await callBash(ctx, {
-        command: 'echo started; sleep 0.25; echo finished',
+        command: process.platform === 'win32'
+          ? "Write-Output 'started'; Start-Sleep -Milliseconds 250; Write-Output 'finished'"
+          : 'echo started; sleep 0.25; echo finished',
         description: 'verify background job runs to completion',
         run_in_background: true,
       }, owner.sessionId)
@@ -558,7 +566,11 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
       const result = await tools.call({
         id: `inv-bg-abort-${randomId()}`,
         name: 'bash',
-        args: { command: 'echo alive', description: 'verify background ignores abort', run_in_background: true },
+        args: {
+          command: process.platform === 'win32' ? "Write-Output 'alive'" : 'echo alive',
+          description: 'verify background ignores abort',
+          run_in_background: true,
+        },
         signal: controller.signal,
         sessionId: owner.sessionId,
       })

@@ -172,6 +172,20 @@ export function registerBuiltinOps(
    * 不需要网页目录树，也不需要用户手填路径。取消选择是正常结果，不是错误。
    */
   op('workspace.pick', async () => {
+    const platform = ctx.get<{ dialog?: { pickDirectory(): Promise<string | undefined> } }>('platform')
+    if (platform?.dialog) {
+      try {
+        const picked = await platform.dialog.pickDirectory()
+        if (!picked) return { cancelled: true }
+        const path = normalizePath(picked)
+        if (!statSync(path).isDirectory()) throw new Error('选择的不是文件夹')
+        return { path }
+      } catch (err) {
+        throw new HttpError('bad-request', `系统文件夹选择失败: ${(err as Error).message}`)
+      }
+    }
+
+    // 网页端没有 Electron 对话框；macOS 继续保留系统原生选择器兜底。
     if (process.platform !== 'darwin') {
       throw new HttpError('no-capability', '当前系统还没有接入系统文件夹选择窗口', 503)
     }

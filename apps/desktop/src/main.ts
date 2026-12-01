@@ -7,7 +7,7 @@
  */
 
 import { existsSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 
 import { app, BrowserWindow, desktopCapturer, ipcMain, screen, systemPreferences } from 'electron'
 import { desktopFaces } from '@meng/platform/desktop'
@@ -350,12 +350,15 @@ async function quitFromStartup(): Promise<void> {
 
 async function main(): Promise<void> {
   app.setName('梦')
-  // GUI 应用启动时 PATH 往往不含 /bin；bash 工具需要它。
-  const pathParts = (process.env.PATH ?? '').split(':').filter(Boolean)
-  for (const part of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']) {
-    if (!pathParts.includes(part)) pathParts.push(part)
+  // GUI 应用启动时 PATH 往往不含 shell 工具；Windows 还必须保留 ; 分隔符，
+  // 否则 C:\... 会被按冒号切碎，后面所有 spawn 都找不到命令。
+  const pathParts = (process.env.PATH ?? process.env.Path ?? '').split(delimiter).filter(Boolean)
+  if (process.platform !== 'win32') {
+    for (const part of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']) {
+      if (!pathParts.includes(part)) pathParts.push(part)
+    }
   }
-  process.env.PATH = pathParts.join(':')
+  process.env.PATH = pathParts.join(delimiter)
 
   const workspace = defaultWorkspace()
   if (workspace) {
