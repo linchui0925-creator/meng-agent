@@ -1,17 +1,17 @@
 {
-  "version": "0.2.3",
-  "download": "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.3/meng-desktop-0.2.3-arm64-mac.zip",
+  "version": "0.1.0",
+  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-desktop-0.1.0-arm64-mac.zip",
   "mirrors": [
-    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.3/meng-desktop-0.2.3-arm64-mac.zip",
-    "https://api.github.com/repos/linchui0925-creator/meng-agent/releases/assets/794498578",
-    "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.3/meng-desktop-0.2.3-arm64-mac.zip"
+    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-desktop-0.1.0-arm64-mac.zip",
+    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-desktop-0.1.0-arm64-mac.zip"
   ],
-  "sha256": "d40150b4709f6b20e519770588cbb83a31ff7482e0574f9aa245dc7ac1549bad",
-  "size": 148100813,
-  "publishedAt": 1795672017000,
-  "notes": "新增交付模式分流、技能 allowed-tools 授权、任务证据状态、完成门、主动子智能体角色和持久运行指标；同步修复前端类型检查边界。",
+  "sha256": "02c8b5f606bd3bb9d14b6897a13a1fa90ca0bde284d16502af9567b2d0c45b56",
+  "size": 146290675,
+  "publishedAt": 1796111926978,
+  "platform": "darwin",
   "arch": [
     "arm64"
   ],
-  "signature": "njnJsAuoJhZrnATmYOFd2oFW9RLNTiuqXeCNA+gf68BWc0HEI8GA+uKRXwXiJuxEXiZ/SkwCBTJWRS4uG8NeBA=="
+  "notes": "梦桌面端首个公开 0.1.0 版本：修复插件工坊、跨平台文件和工作区问题，提供 Apple Silicon 安装包。",
+  "signature": "fGQFhchNo6d3WLA0a9FCGm9kPa6AkRuiunvOLFQzLaqFgvO9qITDqD2a/5encvhzwOxOSAZK7eXPAMBxn5BeCw=="
 }

@@ -1,18 +1,17 @@
 {
-  "version": "0.2.6",
-  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.6/meng-0.2.6-win-x64.zip",
+  "version": "0.1.0",
+  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-0.1.0-win-x64.zip",
   "mirrors": [
-    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.6/meng-0.2.6-win-x64.zip",
-    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.2.6/meng-0.2.6-win-x64.zip",
-    "https://api.github.com/repos/linchui0925-creator/meng-agent/releases/assets/815990498"
+    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-0.1.0-win-x64.zip",
+    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-0.1.0-win-x64.zip"
   ],
-  "sha256": "89f114269c01fce4f37e964c66513920d2e27ec2186bf2642c1103050588ffc5",
-  "size": 175803446,
-  "publishedAt": 1796104169385,
+  "sha256": "8561b7440f0133f4cd514530755d01528a651834b0a5fc8e267d36622c2317f2",
+  "size": 173327104,
+  "publishedAt": 1796111926978,
   "platform": "win32",
   "arch": [
     "x64"
   ],
-  "notes": "修复 Windows 路由“不是文件”，补齐 PowerShell 执行、PATH、目录选择和工作目录处理。",
-  "signature": "bCsMNAykC0BskYu++SEArOqcN1vdjd2Pzfnqf/2BfZ9u3s4SP9glYNNGMy/u6vj3Fb/huVDo/61d1I8tehxSCA=="
+  "notes": "梦桌面端首个公开 0.1.0 版本：修复 Windows 启动、路径、插件工坊构建打包安装、跨平台原生模块和文件路由问题。",
+  "signature": "lpM2zBflyjJOUzpYusOH0UMQile0P5l0Aa1ySgdB6plm7L/LIo01n097akdCAbCZy63Z24oY1xnTyJvA5LnTAg=="
 }
