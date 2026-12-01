@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
+  "scripts": {
+    "test": "for f in test/*.ts; do node --experimental-strip-types \"$f\" || exit 1; done"
+  },
   "dependencies": {
     "@meng/core": "workspace:*",
     "@meng/llm": "workspace:*",

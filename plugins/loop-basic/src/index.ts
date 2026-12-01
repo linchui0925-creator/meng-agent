@@ -18,11 +18,11 @@
 
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import { LLM_CODE, type LLMService, type LlmFailure, type Message, type StreamRequest, type TokenUsage } from '@meng/llm'
-import type { SessionService } from '@meng/session'
+import type { SessionEvent, SessionService } from '@meng/session'
 import type { PromptService } from '@meng/prompt'
 import type { ToolCall, ToolService } from '@meng/tools'
 import { getMemory, provideLoop, type LoopService, type TurnStopVerdict } from '@meng/loop'
-import { filterToolsByRoute, getTaskRouter } from '@meng/task-router'
+import { getTaskRouter } from '@meng/task-router'
 
 export const name = 'meng-loop-basic'
 export const inject = ['llm', 'session', 'tools', 'prompt']
@@ -60,16 +60,27 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
       const toolTrace: ProgressTool[] = []
       const filesTouched = new Set<string>()
       const excluded = new Set(input.excludeTools ?? [])
-      const activeTools = () => {
-        const visible = tools.active().filter((tool) => !excluded.has(tool.name))
-        return taskRoute ? filterToolsByRoute(visible, taskRoute) : visible
-      }
+      let previousToolNames: Set<string> | undefined
+      let consecutiveBlockedCalls = 0
+      const activeTools = () => typeof tools.resolve === 'function'
+        ? tools.resolve({
+            sessionId: input.sessionId,
+            ...(excluded.size > 0 ? { excludeTools: [...excluded] } : {}),
+          }).tools
+        : tools.active().filter((tool) => !excluded.has(tool.name))
       let consecutiveFailures = 0
       let checkpointNudge: string | undefined
+      const addCheckpointNudge = (text: string): void => {
+        checkpointNudge = checkpointNudge ? `${checkpointNudge}
+
+${text}` : text
+      }
       let readOnlyStreak = 0
       let totalToolCalls = 0
       let lastCheckpointToolCall = 0
-      let completionGateRounds = 0
+      let deliveryCalls = 0
+      let lastDeliveryToolCall = 0
+      let stoppingNudged = false
       let firstTextAt: number | undefined
       const startedAt = Date.now()
       const signatureCounts = new Map<string, number>()
@@ -82,13 +93,13 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
         }
 
         const model = input.model ?? config.defaultModel ?? ''
-        const repeatedSignature = [...signatureCounts.values()].some((count) => count >= 3)
+        const toolCallsSinceDelivery = totalToolCalls - lastDeliveryToolCall
         const readOnlyStall = readOnlyStreak >= checkpointAfterReads && totalToolCalls - lastCheckpointToolCall >= checkpointAfterReads
-        const repeatedStall = repeatedSignature && totalToolCalls - lastCheckpointToolCall >= 3
+        const deliveryStall = toolCallsSinceDelivery >= checkpointAfterReads && totalToolCalls - lastCheckpointToolCall >= checkpointAfterReads
         const shouldCheckpoint = turn > 0 && (
           turn % checkpointEvery === 0 ||
           readOnlyStall ||
-          repeatedStall ||
+          deliveryStall ||
           turn >= hardStopSteps
         )
         if (shouldCheckpoint) {
@@ -100,7 +111,11 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
                 source: 'guard' as const,
               }
             : undefined
-          const verdict = forced ?? await progressCheckpoint({
+          const verdict = forced ?? deliveryStallVerdict({
+            deliveryCalls,
+            toolCallsSinceDelivery,
+            threshold: checkpointAfterReads,
+          }) ?? await progressCheckpoint({
             llm,
             model,
             signal: input.signal,
@@ -111,6 +126,8 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
             consecutiveFailures,
             readOnlyStreak,
             totalToolCalls,
+            deliveryCalls,
+            toolCallsSinceDelivery,
             elapsedMs: Date.now() - startedAt,
           })
           session.append(input.sessionId, 'progress/checkpoint', meta({
@@ -130,17 +147,26 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
             yield { type: 'done', reason: 'error', error: reason }
             return
           }
-          checkpointNudge = [
+          addCheckpointNudge([
             '[运行监督器提示]',
             verdict.reason,
             ...(verdict.nextFocus ? [`下一步重点：${verdict.nextFocus}`] : []),
-            '这不是新的用户任务；不要从头重做，立即按提示收敛到下一步。',
-          ].join('\n')
+            '这不是新的用户任务；结合现有证据决定继续、换方法或收尾。',
+          ].join('\n'))
         }
 
         // 任务状态（Plan/Todo/Goal）会在工具调用中变化，所以系统提示不能在一轮开头
         // 只渲染一次。每次模型请求前重算；内容没变时 provider 仍可复用前缀缓存。
         const system = await prompt.render({ sessionId: input.sessionId })
+        const requestTools = activeTools()
+        const currentToolNames = new Set(requestTools.map((tool) => tool.name))
+        const toolChange = previousToolNames === undefined
+          ? undefined
+          : toolChangeOf(previousToolNames, currentToolNames)
+        previousToolNames = currentToolNames
+        if (toolChange) {
+          session.append(input.sessionId, 'tool/availability', meta(toolChange))
+        }
         const history = expandRecordToolResults(session.project(input.sessionId, {
           ...(input.contextReset === undefined ? {} : { afterSeq: input.contextReset.afterSeq }),
         }), ctx.get('records'))
@@ -156,12 +182,11 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
               }],
             }]
           : []
-        const checkpointMessage: Message[] = checkpointNudge
-          ? [{ role: 'user', content: [{ type: 'text', text: checkpointNudge }] }]
-          : []
-        // 监督器/完成门提示只注入下一次模型请求，不能粘在后半段每一轮。
+        const runtimeMessages: Message[] = []
+        if (checkpointNudge) runtimeMessages.push({ role: 'user', content: [{ type: 'text', text: checkpointNudge }] })
+        // 监督器、重复调用和工具变化提示只注入下一次模型请求，不能粘在后半段每一轮。
         checkpointNudge = undefined
-        const baseMessages = [...reference, ...history, ...checkpointMessage]
+        const baseMessages = [...reference, ...history, ...runtimeMessages]
         let preparedMessages = baseMessages
         if (memory) {
           try {
@@ -169,7 +194,7 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
               sessionId: input.sessionId,
               model,
               system,
-              tools: activeTools(),
+              tools: requestTools,
               messages: baseMessages,
               ...(runId ? { runId } : {}),
               ...(input.signal ? { signal: input.signal } : {}),
@@ -190,7 +215,7 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
           // 只给**启用的组**。全量进 prompt 会吃掉上下文, 也让模型更容易选错;
           // 分组开关在设置页里 (配置 tools.disabled); excludeTools 再裁掉从属运行
           // 不可递归调用的编排工具。
-          tools: activeTools(),
+          tools: requestTools,
           signal: input.signal,
         }
 
@@ -306,45 +331,79 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
             () => ({ stop: true as const }),
           )
           if (!verdict.stop) {
-            completionGateRounds++
-            if (completionGateRounds > 3) {
-              const reason = `完成门连续 ${completionGateRounds} 次未通过：${verdict.message}`
-              session.append(input.sessionId, 'turn/ended', meta({
-                reason: 'error',
-                error: reason,
-                code: 'COMPLETION_GATE',
-              }))
-              yield { type: 'done', reason: 'error', error: reason }
-              return
+            if (verdict.source === 'subagent') {
+              // 子代理仍在运行时，先等待一次并回传状态；运行中的子代理不是失败。
+              const subagent = ctx.get<{
+                list(parentSessionId?: string): Array<{ wait(timeoutMs?: number): Promise<unknown>; snapshot(): { settled: boolean } }>
+              }>('subagent')
+              const activeChildren = subagent?.list(input.sessionId).filter((run) => !run.snapshot().settled) ?? []
+              if (activeChildren.length > 0) {
+                await Promise.all(activeChildren.map((run) => run.wait(15_000)))
+                addCheckpointNudge([
+                  '[子代理状态]',
+                  verdict.message,
+                  '已完成一次自动等待。若仍在运行，继续处理主路径或再次查看状态。',
+                ].join('\n'))
+                continue
+              }
             }
-            checkpointNudge = [
-              '[完成门]',
-              verdict.message,
-              '这不是新的用户任务。先补齐完成条件，再给最终答复。',
-            ].join('\n')
-            continue
+            // 运行时提醒最多一次；模型仍可选择收尾，不再出现 COMPLETION_GATE 硬失败。
+            if (!stoppingNudged) {
+              stoppingNudged = true
+              addCheckpointNudge([
+                '[运行提醒]',
+                verdict.message,
+                '这不是新的用户任务。结合当前结果决定继续、换方法或收尾。',
+              ].join('\n'))
+              continue
+            }
           }
           session.append(input.sessionId, 'turn/ended', meta({ reason: 'stop' }))
           yield { type: 'done', reason: 'stop' }
           return
         }
 
-        for (const call of calls) {
+        type SettledCall = { call: ToolCall; result: Awaited<ReturnType<typeof tools.call>> }
+        const runCall = async (call: ToolCall): Promise<SettledCall> => ({
+          call,
           // signal 透传给工具: 审批等待中用户点"中止", 问题要能跟着取消
-          const result = await tools.call({
+          result: await tools.call({
             ...call,
             sessionId: input.sessionId,
             runId,
             signal: input.signal,
-          })
+          }),
+        })
+        const parallel = calls.length > 1 && calls.every((call) => PARALLEL_READ_TOOLS.has(call.name))
+        let settled: SettledCall[]
+        if (parallel) {
+          settled = await Promise.all(calls.map(runCall))
+        } else {
+          settled = []
+          for (const call of calls) settled.push(await runCall(call))
+        }
+        // 即使工具并发完成，证据、计数和前端展示仍按模型给出的调用顺序提交。
+        for (const { call, result } of settled) {
           const signature = `${call.name}:${stableJson(call.args)}`
           const file = fileOfTool(call)
           const readOnly = isReadOnlyTool(call)
           const target = targetOfTool(call)
           totalToolCalls++
-          signatureCounts.set(signature, (signatureCounts.get(signature) ?? 0) + 1)
-          readOnlyStreak = readOnly ? readOnlyStreak + 1 : 0
-          if (file) filesTouched.add(file)
+          const signatureCount = (signatureCounts.get(signature) ?? 0) + 1
+          signatureCounts.set(signature, signatureCount)
+          if (REPEAT_REMINDER_THRESHOLDS.has(signatureCount) && !isCoordinationSignature(signature)) {
+            addCheckpointNudge([
+              '[重复工具调用提醒]',
+              `同一工具和参数已执行 ${signatureCount} 次：${call.name}`,
+              '先阅读上一轮结果。任务未完成时，换方法、换参数或先整理已有证据；这次调用仍已正常执行。',
+            ].join('\n'))
+          }
+          if (!result.blocked) readOnlyStreak = readOnly ? readOnlyStreak + 1 : 0
+          if (result.ok && file) filesTouched.add(file)
+          if (result.ok && DELIVERY_TOOLS.has(call.name)) {
+            deliveryCalls++
+            lastDeliveryToolCall = totalToolCalls
+          }
           toolTrace.push({
             name: call.name,
             ok: result.ok,
@@ -353,8 +412,23 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
             ...(file ? { file } : {}),
             ...(target ? { target } : {}),
             ...(result.ok ? {} : { error: result.error ?? result.text }),
+            ...(result.blocked ? { blocked: true } : {}),
           })
-          consecutiveFailures = result.ok ? 0 : consecutiveFailures + 1
+          if (result.blocked) {
+            consecutiveBlockedCalls++
+            if (consecutiveBlockedCalls === 3) {
+              addCheckpointNudge([
+                '[工具拦截提醒]',
+                `连续 ${consecutiveBlockedCalls} 次工具调用被运行时拦截。`,
+                `最近原因：${result.error ?? result.text ?? '未提供原因'}`,
+                '先根据原因调整工具、权限或参数；不要反复试探同一个被拒绝的调用。',
+              ].join('\n'))
+            }
+          } else {
+            consecutiveBlockedCalls = 0
+          }
+          if (result.ok) consecutiveFailures = 0
+          else if (!result.blocked) consecutiveFailures += 1
           yield { type: 'tool', call, result: result.ok ? result.text : (result.error ?? '') }
         }
       }
@@ -364,6 +438,25 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
   return provideLoop(ctx, service)
 }
 
+function toolChangeOf(previous: ReadonlySet<string>, current: ReadonlySet<string>): {
+  added: string[]
+  removed: string[]
+  available: string[]
+} | undefined {
+  const added = [...current].filter((name) => !previous.has(name)).sort()
+  const removed = [...previous].filter((name) => !current.has(name)).sort()
+  if (added.length === 0 && removed.length === 0) return undefined
+  return { added, removed, available: [...current].sort() }
+}
+
+const DELIVERY_TOOLS = new Set([
+  'edit', 'write',
+  'studio_create', 'studio_adapt', 'studio_build', 'studio_pack', 'studio_validate',
+  'studio_verify', 'studio_install', 'studio_finish',
+])
+
+const REPEAT_REMINDER_THRESHOLDS = new Set([3, 5, 8])
+
 interface ProgressTool {
   name: string
   ok: boolean
@@ -372,13 +465,29 @@ interface ProgressTool {
   file?: string
   target?: string
   error?: string
+  blocked?: boolean
 }
 
-interface ProgressVerdict {
+export interface ProgressVerdict {
   decision: 'continue' | 'stop'
   reason: string
   source: 'guard' | 'model'
   nextFocus?: string
+}
+
+export function deliveryStallVerdict(input: {
+  deliveryCalls: number
+  toolCallsSinceDelivery: number
+  threshold?: number
+}): ProgressVerdict | undefined {
+  const threshold = Math.max(1, Math.floor(input.threshold ?? 8))
+  if (input.deliveryCalls > 0 || input.toolCallsSinceDelivery < threshold) return undefined
+  return {
+    decision: 'continue',
+    source: 'guard',
+    reason: `连续 ${input.toolCallsSinceDelivery} 次工具调用后还没有产生修改或交付动作`,
+    nextFocus: '检查已有证据是否足够。需要修改就开始实施；只是调研就整理结论并回答，不要为了流程继续泛化检索。',
+  }
 }
 
 async function progressCheckpoint(input: {
@@ -392,29 +501,33 @@ async function progressCheckpoint(input: {
   consecutiveFailures: number
   readOnlyStreak: number
   totalToolCalls: number
+  deliveryCalls: number
+  toolCallsSinceDelivery: number
   elapsedMs: number
 }): Promise<ProgressVerdict> {
   const recent = input.tools.slice(-16)
   const counts = new Map<string, number>()
   for (const tool of recent) counts.set(tool.signature, (counts.get(tool.signature) ?? 0) + 1)
-  const repeated = [...counts.entries()].find(([, count]) => count >= 3)
+  const repeated = [...counts.entries()].find(([signature, count]) => count >= 3 && !isCoordinationSignature(signature))
   if (repeated) {
     return {
-      decision: 'stop',
+      decision: 'continue',
       source: 'guard',
-      reason: `同一工具和参数重复调用 ${repeated[1]} 次，任务没有继续推进`,
+      reason: `同一工具和参数重复调用 ${repeated[1]} 次`,
+      nextFocus: '先阅读上一轮结果，再决定是否换方法、换参数或按已有证据收尾。',
     }
   }
   if (input.consecutiveFailures >= 5) {
     return {
-      decision: 'stop',
+      decision: 'continue',
       source: 'guard',
-      reason: `连续 ${input.consecutiveFailures} 次工具失败，继续执行只会重复报错`,
+      reason: `连续 ${input.consecutiveFailures} 次工具失败`,
+      nextFocus: '把真实错误作为证据，检查工具参数、权限或替代路径；不要盲目重复同一调用。',
     }
   }
 
   if (!input.model) {
-    return { decision: 'continue', source: 'guard', reason: '自检模型未配置，确定性护栏未发现异常' }
+    return { decision: 'continue', source: 'guard', reason: '自检模型未配置，没有发现明确的阻塞证据' }
   }
 
   const snapshot = {
@@ -427,14 +540,23 @@ async function progressCheckpoint(input: {
       ...(tool.target ? { target: tool.target } : {}),
       ...(tool.file ? { file: tool.file } : {}),
       ...(tool.error ? { error: tool.error.slice(0, 240) } : {}),
+      ...(tool.blocked ? { blocked: true } : {}),
     })),
     filesTouched: input.filesTouched.slice(-20),
     consecutiveFailures: input.consecutiveFailures,
+    policyBlocks: input.tools.filter((tool) => tool.blocked).length,
     readOnlyStreak: input.readOnlyStreak,
     totalToolCalls: input.totalToolCalls,
     readCalls: input.tools.filter((tool) => tool.readOnly).length,
     progressCalls: input.tools.filter((tool) => !tool.readOnly).length,
+    deliveryCalls: input.deliveryCalls,
+    toolCallsSinceDelivery: input.toolCallsSinceDelivery,
     elapsedMs: input.elapsedMs,
+    repeatedCalls: repeated
+      ? input.tools.slice(-16)
+          .filter((tool) => tool.signature === repeated[0])
+          .map((tool) => ({ name: tool.name, target: tool.target, ok: tool.ok }))
+      : [],
   }
 
   try {
@@ -447,8 +569,9 @@ async function progressCheckpoint(input: {
             type: 'text',
             text:
               '你是长任务运行监督器。判断 agent 当前是否在正常推进用户目标。' +
-              '只有明确发现反复循环、持续报错、偏离目标或无法继续时才 stop；正常探索、实现、构建、修复都属于 continue。' +
-              '不要继续做任务，只输出 JSON：{"decision":"continue|stop","reason":"一句话原因","nextFocus":"继续时最该关注什么"}。',
+              '默认 continue。只有明确发现无新证据的循环、持续报错、偏离目标、被外部条件阻塞或无法继续时才 stop；正常探索、实现、构建、修复和等待都属于 continue。' +
+              '不要要求模型必须创建 Todo 或 Plan。不要因为暂时只是只读调用就判定失败；只在已有证据表明方法无效时建议换路径。' +
+              '只输出 JSON：{"decision":"continue|stop","reason":"一句话原因","nextFocus":"继续时最该关注什么"}。',
           }],
         },
         {
@@ -515,12 +638,26 @@ function stableJson(value: unknown): string {
   }
 }
 
-const READ_ONLY_TOOLS = new Set([
-  'read', 'grep', 'glob', 'memory_search', 'memory_read', 'job_output', 'job_list', 'skill', 'get_goal',
+// 同一步里的独立只读动作可以并发；写入、安装、Todo、子代理等一律保持串行。
+// 这里用显式白名单，不按 mutates=false 批量推断，避免把“等待型”工具并行成竞态。
+const PARALLEL_READ_TOOLS = new Set([
+  'read', 'read_many', 'grep', 'glob', 'memory_search', 'memory_read',
+  'job_output', 'job_list', 'subagent_status', 'subagent_wait',
 ])
+
+const READ_ONLY_TOOLS = new Set([
+  'read', 'read_many', 'grep', 'glob', 'memory_search', 'memory_read', 'job_output', 'job_list',
+  'skill', 'get_goal', 'subagent_status', 'subagent_wait',
+])
+
+const COORDINATION_TOOLS = new Set(['subagent_status', 'subagent_wait', 'job_output', 'job_list'])
 
 function isReadOnlyTool(call: ToolCall): boolean {
   return READ_ONLY_TOOLS.has(call.name)
+}
+
+function isCoordinationSignature(signature: string): boolean {
+  return COORDINATION_TOOLS.has(signature.slice(0, signature.indexOf(':')))
 }
 
 function targetOfTool(call: ToolCall): string | undefined {

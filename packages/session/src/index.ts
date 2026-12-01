@@ -28,6 +28,8 @@ export type SessionEventType =
   | 'tool/called'
   | 'tool/completed'
   | 'tool/blocked'
+  /** 工具能力在步骤间变化：记录增删和当前可用集，作为后续模型的稳定事实。 */
+  | 'tool/availability'
   | 'question/asked'
   | 'question/answered'
   /** 模型切换边界：之后使用新上下文，之前只作为参考文本。 */
@@ -204,6 +206,29 @@ export function apply(
           }
           out.push({ role: 'user', content })
         }
+        if (event.type === 'tool/availability') {
+          const { added, removed, available } = event.data as {
+            added?: unknown
+            removed?: unknown
+            available?: unknown
+          }
+          const list = (value: unknown): string[] => Array.isArray(value)
+            ? value.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+            : []
+          out.push({
+            role: 'user',
+            content: [{
+              type: 'text',
+              text: [
+                '[工具能力已变化]',
+                ...(list(removed).length ? [`已移除：${list(removed).join(', ')}`] : []),
+                ...(list(added).length ? [`已新增：${list(added).join(', ')}`] : []),
+                `当前可用：${list(available).join(', ') || '无'}`,
+                '只调用当前工具列表中的工具；已移除的工具不要继续尝试。',
+              ].join('\n'),
+            }],
+          })
+        }
         if (event.type === 'llm/completed') {
           const { text, reasoning, toolCalls } = event.data as {
             text?: string
@@ -229,19 +254,25 @@ export function apply(
           }
           out.push({ role: 'assistant', content: blocks })
         }
-        if (event.type === 'tool/completed') {
-          const { callId, result, ok, recordId, truncated, bytes } = event.data as {
+        if (event.type === 'tool/completed' || event.type === 'tool/blocked') {
+          const { callId, result, ok, reason, recordId, truncated, bytes } = event.data as {
             callId?: string
             result?: string
             ok?: boolean
+            reason?: string
             recordId?: string
             truncated?: boolean
             bytes?: number
           }
-          const text = ok === false ? `错误: ${result ?? ''}` : (result ?? '')
+          const blocked = event.type === 'tool/blocked'
+          const text = blocked
+            ? `工具被拦截: ${reason ?? '未提供原因'}`
+            : ok === false ? `错误: ${result ?? ''}` : (result ?? '')
           // 工具结果是**块**而不是消息上的扁平字段: 一条 user 消息可以同时装
           // 多个工具结果 (并发调用时就是这样), 也便于将来结果里带图片。
-          // 归属靠 toolCallId, 和 assistant 侧的 tool-call 块配对
+          // 归属靠 toolCallId, 和 assistant 侧的 tool-call 块配对。
+          // blocked 也必须投影：否则 ReAct 循环只看到自己发起调用，却收不到
+          // Observation，会误以为工具没有执行而不断换参数重试。
           out.push({
             role: 'tool',
             content: [
@@ -249,7 +280,7 @@ export function apply(
                 type: 'tool-result',
                 toolCallId: callId ?? '',
                 content: [{ type: 'text', text }],
-                ...(ok === false ? { isError: true } : {}),
+                ...(blocked || ok === false ? { isError: true } : {}),
                 ...(recordId ? { recordId } : {}),
                 ...(truncated === true ? { truncated: true } : {}),
                 ...(typeof bytes === 'number' ? { bytes } : {}),
@@ -260,6 +291,31 @@ export function apply(
         // job/started **刻意不投影**: 模型刚拿到 job_id, 它本来就知道自己起了活。
         // 再塞一条"你起了个任务"只是往上下文里灌噪音 —— 而 job/completed 必须投影,
         // 因为"它什么时候结束的"是模型等不到、也猜不到的信息
+        if (event.type === 'subagent/completed') {
+          const sub = event.data as {
+            id?: unknown
+            childSessionId?: unknown
+            status?: unknown
+            summary?: unknown
+            role?: unknown
+            writeScope?: unknown
+            error?: unknown
+          }
+          const scope = Array.isArray(sub.writeScope) && sub.writeScope.length > 0
+            ? `\nwrite_scope: ${sub.writeScope.join(', ')}`
+            : ''
+          const error = typeof sub.error === 'string' && sub.error ? `\nerror: ${sub.error}` : ''
+          out.push({
+            role: 'user',
+            content: [{
+              type: 'text',
+              text:
+                `[子智能体 ${String(sub.id ?? '')} 已结束: ${String(sub.status ?? 'unknown')}]\n` +
+                `${String(sub.summary ?? '')}${scope}${error}\n` +
+                'Use subagent_status or subagent_wait for details. Do not repeat work the child completed.',
+            }],
+          })
+        }
         if (event.type === 'job/completed') {
           const job = event.data as {
             id?: string

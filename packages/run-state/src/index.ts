@@ -32,7 +32,7 @@ interface PendingCall {
   verification?: VerificationKind
 }
 
-const MARKER_TOOLS = new Set(['read', 'write', 'edit', 'glob', 'grep', 'bash'])
+const MARKER_TOOLS = new Set(['read', 'write', 'edit', 'glob', 'grep', 'bash', 'studio_finish', 'studio_validate', 'studio_build', 'studio_pack', 'studio_verify', 'studio_install', 'studio_install_package'])
 
 /**
  * 只投影“任务动作”，不投影工具输出。
@@ -177,6 +177,12 @@ function classifyCall(tool: string, args: Record<string, unknown>): Pick<RunMark
   if (tool === 'bash') {
     const command = stringOf(args.command) ?? ''
     return { kind: 'verify', verification: verificationKind(command) }
+  }
+  if (tool === 'studio_finish' || tool === 'studio_validate' || tool === 'studio_verify' || tool === 'studio_install' || tool === 'studio_install_package') {
+    return { kind: 'verify', verification: 'check' }
+  }
+  if (tool === 'studio_build' || tool === 'studio_pack') {
+    return { kind: 'verify', verification: 'build' }
   }
   return undefined
 }

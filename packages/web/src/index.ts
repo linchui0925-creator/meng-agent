@@ -193,6 +193,18 @@ export async function apply(ctx: Ctx, config: WebConfig = {}): Promise<Disposer>
 
   // 会话事件 → 下行。这是"事件流是唯一真相源"的兑现处:
   // 界面上看到的一切都是这条流的投影, 前端不另存一份状态
+  const offToolProgress = ctx.on('tools/progress', (call: { name: string; id: string; sessionId?: string; runId?: string }, progress: unknown) => {
+    if (!call.sessionId) return
+    service.broadcast('tool/progress', {
+      callId: call.id,
+      tool: call.name,
+      progress,
+    }, {
+      sessionId: call.sessionId,
+      ...(call.runId ? { runId: call.runId } : {}),
+    })
+  })
+
   const offEvent = ctx.on('session/event', (event: SessionEvent) => {
     publish({
       type: event.type,
@@ -223,6 +235,7 @@ export async function apply(ctx: Ctx, config: WebConfig = {}): Promise<Disposer>
 
   return () => {
     offOps()
+    offToolProgress()
     offEvent()
     subscribers.clear()
     ws.dispose()
@@ -284,8 +297,8 @@ export type { HttpApp, RouteCtx, SessionEventType }
 /** 前端/插件可复用的下行事件闭集。插件不许发明新 type (契约 §2) */
 export const EVENT_TYPES = [
   'hello', 'session/created', 'turn/started', 'llm/chunk', 'llm/completed',
-  'tool/called', 'tool/completed', 'tool/blocked', 'question/asked', 'question/answered',
+  'tool/called', 'tool/progress', 'tool/completed', 'tool/blocked', 'tool/availability', 'question/asked', 'question/answered',
   'model/switched', 'context/compacted', 'progress/checkpoint',
   'plan/mode', 'plan/submitted', 'todo/write', 'goal/change', 'subagent/started', 'subagent/completed',
-  'job/started', 'job/completed', 'turn/ended', 'plugin/graph', 'error',
+  'job/started', 'job/completed', 'turn/ended', 'plugin/graph', 'plugin/runtime-add', 'plugin/runtime-remove', 'error',
 ] as const

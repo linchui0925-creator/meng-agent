@@ -37,6 +37,24 @@ export const LOOP_CAPABILITY = 'loop'
  * loop 在每次请求模型前把当前消息交给它做工具结果裁剪和超长摘要。
  */
 export const MEMORY_CAPABILITY = 'memory'
+export const RUN_TOOL_FILTER_CAPABILITY = 'run-tool-filter'
+
+export interface RunToolFilterInput {
+  sessionId: string
+  tools: readonly ToolSpec[]
+}
+
+export interface RunToolFilterService {
+  filter(input: RunToolFilterInput): ToolSpec[]
+}
+
+export function provideRunToolFilter(ctx: Ctx, service: RunToolFilterService): Disposer {
+  return ctx.set<RunToolFilterService>(RUN_TOOL_FILTER_CAPABILITY, service)
+}
+
+export function getRunToolFilter(ctx: Ctx): RunToolFilterService | undefined {
+  return ctx.get<RunToolFilterService>(RUN_TOOL_FILTER_CAPABILITY)
+}
 
 export interface MemoryPrepareInput {
   sessionId: string
@@ -153,7 +171,7 @@ export type LoopEvent =
   | { type: 'done'; reason: 'stop' | 'max-turns' | 'error' | 'aborted'; error?: string }
 
 
-/** 正常结束前的完成门。插件可以要求继续执行，而不是直接结束。 */
+/** 模型准备结束本轮时的软提醒入口。它不是硬完成门。 */
 export interface TurnStopInput {
   sessionId: string
   runId?: string
@@ -163,7 +181,11 @@ export interface TurnStopInput {
 
 export type TurnStopVerdict =
   | { stop: true }
-  | { stop: false; message: string; source?: string }
+  | {
+      stop: false
+      message: string
+      source?: string
+    }
 
 export interface LoopService {
   run(input: RunInput): AsyncIterable<LoopEvent>

@@ -102,6 +102,13 @@ export interface ExecRead {
   stderrSpillPath?: string
 }
 
+export interface ExecRunOptions {
+  /** 仅用于界面实时预览；最终结果仍以 run() 返回值为唯一真相。 */
+  onProgress?: (read: ExecRead) => void
+  /** 进度合帧间隔，缺省 120ms。 */
+  progressIntervalMs?: number
+}
+
 export interface ExecProcess {
   readonly status: 'running' | 'completed' | 'killed'
   readonly exitCode: number | null
@@ -127,7 +134,7 @@ export interface ExecService {
   readonly maxTimeoutMs: number
   /** 补齐缺省 + 校验 + 上限裁剪。校验失败抛 ExecError('EXEC_INVALID') */
   resolve(request: ExecRequest): ExecSpec
-  run(spec: ExecSpec): Promise<ExecResult>
+  run(spec: ExecSpec, options?: ExecRunOptions): Promise<ExecResult>
   start(spec: ExecSpec): ExecProcess
 }
 

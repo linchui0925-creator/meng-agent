@@ -294,7 +294,13 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
       }
 
       try {
-        const result = await exec.run(spec)
+        const result = await exec.run(spec, {
+          onProgress: (read) => call?.onProgress?.({
+            text: tailProgress(read.delta),
+            lossy: read.lossy,
+            stream: 'combined',
+          }),
+        })
         // 只有"命令没跑起来 / 被人叫停"才判失败。非零退出与超时都进 render。
         // 中止也要把已产生的输出带出去: 半截构建日志是模型重试的唯一依据
         if (result.aborted) {
@@ -356,6 +362,11 @@ function exitDetail(result: ExecResult): string {
 
 function posix(p: string): string {
   return p.split('\\').join('/')
+}
+
+function tailProgress(text: string): string {
+  const limit = 8_000
+  return text.length > limit ? text.slice(-limit) : text
 }
 
 function errText(err: unknown): string {

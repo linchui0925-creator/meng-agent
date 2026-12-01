@@ -22,15 +22,26 @@ import type { ToolSpec } from '@meng/llm'
 export const name = 'meng-tools'
 export const inject = ['session', 'llm']
 
+export interface ToolProgress {
+  /** 当前保留窗口的完整尾部快照，不是增量；界面应替换而不是追加。 */
+  text: string
+  lossy?: boolean
+  stream?: 'combined' | 'stdout' | 'stderr'
+}
+
 export interface ToolCall {
   id: string
   name: string
   args: Record<string, unknown>
   /** 事件归属。不传则落到游离会话, 前端收不到 —— 调用方应当总是传 */
   sessionId?: string
+  /** 框架内部动作（自动脚手架等），不参与普通任务路由和用户工具预算。 */
+  internal?: boolean
   runId?: string
   /** 轮次的中止信号。工具可在长等待 (如审批) 时监听它提前退出 */
   signal?: AbortSignal
+  /** 运行中的临时输出。只给界面，不落会话库、不进模型上下文。 */
+  onProgress?: (progress: ToolProgress) => void
   /**
    * 本次调用的**授权凭据**。由 `tools/pre-execute` 上的策略写入, 工具读它。
    *
@@ -71,6 +82,8 @@ export interface ToolResult {
   ok: boolean
   text: string
   error?: string
+  /** 被策略/审批/未知工具拦下，不是工具自身执行失败。 */
+  blocked?: boolean
   /** 层 2: 结构化真值。比如 bash 的 `{ exitCode, stdout, stderr }` */
   value?: unknown
   /** 层 3: 界面元信息。**不进 wire 的 prompt**, 只进记录库与工具卡 */
@@ -131,8 +144,40 @@ export interface ApprovalService {
   }): Promise<{ outcome: string; answer?: string; error?: string }>
 }
 
+export interface ToolPolicyInput {
+  sessionId: string
+  /** 已经过用户工具组开关，但仍未经过任务/阶段策略的工具面。 */
+  tools: readonly ToolSpec[]
+}
+
+export interface ToolPolicyDecision {
+  /** 当前策略允许的工具名；出现空数组表示当前阶段一个工具都不给。 */
+  allow?: readonly string[]
+  /** 当前阶段显式需要的工具；最终会补回，但不能绕过用户关闭的工具组。 */
+  require?: readonly string[]
+  /** 当前阶段明确禁止的工具；优先级最高。 */
+  deny?: readonly string[]
+  reason?: string
+}
+
+export interface ToolPolicy {
+  id: string
+  /** 小的先执行；只影响策略计算顺序，不是工具顺序。 */
+  order?: number
+  decide(input: ToolPolicyInput): ToolPolicyDecision
+}
+
+export interface ToolResolution {
+  tools: ToolSpec[]
+  denied: Array<{ name: string; reason?: string }>
+  required: string[]
+}
+
 export interface ToolService {
   register(def: ToolDef): Disposer
+  registerPolicy(policy: ToolPolicy): Disposer
+  /** 统一解析用户开关、任务路线和技能阶段的最终工具面。 */
+  resolve(input: { sessionId: string; excludeTools?: readonly string[] }): ToolResolution
   /** 全部已注册的工具。清单 / 调试 / 断言用 —— **不代表会进 prompt** */
   list(): ToolSpec[]
   /** 会进 prompt 的那些（按 `tools.disabled` 过滤） */
@@ -190,6 +235,7 @@ const specOf = (d: ToolDef): ToolSpec => ({
 
 export function apply(ctx: Ctx): Disposer {
   const defs = new Map<string, ToolDef>()
+  const policies = new Map<string, ToolPolicy>()
 
   /**
    * 被关掉的工具组。**每次现读**: 设置页改完下一轮就生效。
@@ -205,6 +251,44 @@ export function apply(ctx: Ctx): Disposer {
 
 
   const service: ToolService = {
+    registerPolicy(policy) {
+      if (policies.has(policy.id)) throw new Error(`工具策略 ${policy.id} 重复注册`)
+      policies.set(policy.id, policy)
+      return () => { policies.delete(policy.id) }
+    },
+
+    resolve(input) {
+      const active = this.active().filter((tool) => !(input.excludeTools ?? []).includes(tool.name))
+      const byName = new Map(active.map((tool) => [tool.name, tool]))
+      let allowed = new Set(byName.keys())
+      const required = new Set<string>()
+      const denied = new Map<string, string | undefined>()
+      const ordered = [...policies.values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id))
+      for (const policy of ordered) {
+        const decision = policy.decide({ sessionId: input.sessionId, tools: active })
+        if (decision.allow !== undefined) {
+          const policyAllowed = new Set(decision.allow.filter((name) => byName.has(name)))
+          allowed = new Set([...allowed].filter((name) => policyAllowed.has(name)))
+        }
+        for (const name of decision.require ?? []) required.add(name)
+        for (const name of decision.deny ?? []) {
+          allowed.delete(name)
+          denied.set(name, decision.reason)
+        }
+      }
+      // require 是“当前阶段必需”，可以补回被上游任务策略裁掉的工具；
+      // 它不能补回用户关闭的工具组（active 里根本没有），也不能绕过显式 deny。
+      for (const name of required) {
+        if (byName.has(name) && !denied.has(name)) allowed.add(name)
+      }
+      for (const name of denied.keys()) allowed.delete(name)
+      return {
+        tools: active.filter((tool) => allowed.has(tool.name)),
+        denied: [...denied].map(([name, reason]) => ({ name, ...(reason ? { reason } : {}) })),
+        required: [...required],
+      }
+    },
+
     register(def) {
       if (defs.has(def.name)) throw new Error(`工具 ${def.name} 重复注册`)
       if (def.timeoutMs !== undefined) assertTimeout(def.name, def.timeoutMs)
@@ -248,7 +332,9 @@ export function apply(ctx: Ctx): Disposer {
     },
 
     async call(call) {
-      const session = ctx.get<SessionService>('session')
+      // internal 是框架动作：仍走完整策略与执行管线，但不写入模型可见的事件历史。
+      // 否则 tool/completed 会没有对应的 assistant tool-call，形成孤立 tool-result。
+      const session = call.internal === true ? undefined : ctx.get<SessionService>('session')
       // sessionId 是事件归属, 不是 call.id —— 这两个混用过一次,
       // 结果是工具事件全落到"名为 call_1 的会话"里, 前端一条都收不到
       const at = call.sessionId ?? '__detached__'
@@ -259,7 +345,7 @@ export function apply(ctx: Ctx): Disposer {
         // 未知工具也要留事件: 模型调了个不存在的工具, 界面上必须看得见。
         // 否则表现为"模型突然沉默", 而真相只是工具名拼错或插件没装
         session?.append(at, 'tool/blocked', { ...meta, reason: `未知工具 ${call.name}` })
-        return { ok: false, text: '', error: `未知工具 ${call.name}` }
+        return { ok: false, text: '', error: `未知工具 ${call.name}`, blocked: true }
       }
 
       const decision = await ctx.waterfall<PreDecision>('tools/pre-execute', [call, def], () => ({
@@ -308,17 +394,22 @@ export function apply(ctx: Ctx): Disposer {
             ...meta,
             reason: `需要审批但无审批通道, 已拒绝: ${decision.reason}`,
           })
-          return { ok: false, text: '', error: `需要审批 (无通道, 已拒绝): ${decision.reason}` }
+          return { ok: false, text: '', error: `需要审批 (无通道, 已拒绝): ${decision.reason}`, blocked: true }
         }
       }
 
       if (!allowed) {
         const reason = denyReason || `工具 ${call.name} 被拦截`
         session?.append(at, 'tool/blocked', { ...meta, reason })
-        return { ok: false, text: '', error: reason }
+        return { ok: false, text: '', error: reason, blocked: true }
       }
 
       session?.append(at, 'tool/called', { ...meta, args: call.args })
+      const callerProgress = call.onProgress
+      call.onProgress = (progress) => {
+        callerProgress?.(progress)
+        if (progress.text) ctx.emit('tools/progress', call, progress)
+      }
 
       let result: ToolResult
       try {
@@ -344,7 +435,9 @@ export function apply(ctx: Ctx): Disposer {
 
       // 事件里那份是**回显**, 不是数据。全文落记录库, 事件只带一个 id。
       // 这不是优化, 是分工: 事件流要能被完整回放, 而回放不该读几 MB 的 stdout
-      const text = result.ok ? result.text : (result.error ?? '')
+      const text = result.ok
+        ? result.text
+        : (result.error?.trim() || result.text.trim() || '工具执行失败（未返回原因）')
       /**
        * **没有 sessionId 的调用不落记录。**
        *
@@ -355,7 +448,7 @@ export function apply(ctx: Ctx): Disposer {
       // 只在**有会话**时落记录。自检 (invariant) 与 demo 探针跑工具时没有会话,
       // 它们落进来的话, 用户在设置页看到的"最近用过 14 次 bash"其实是启动自检
       // 刷出来的 —— 而那个数字正是他判断"要不要关掉这组工具"的依据
-      const writer = call.sessionId ? ctx.get<RecordWriter>('records') : undefined
+      const writer = call.internal === true ? undefined : call.sessionId ? ctx.get<RecordWriter>('records') : undefined
       const recordId = writer?.put({
         ...(call.sessionId ? { sessionId: call.sessionId } : {}),
         ...(call.runId ? { runId: call.runId } : {}),

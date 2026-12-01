@@ -35,6 +35,7 @@ import {
   type ExecRead,
   type ExecRequest,
   type ExecResult,
+  type ExecRunOptions,
   type ExecService,
   type ExecSpec,
   type ExecStream,
@@ -344,8 +345,8 @@ class LocalBashExecutor implements ExecService {
     }
   }
 
-  async run(spec: ExecSpec): Promise<ExecResult> {
-    return await this.runArgv(spec, ['bash', '-c', spec.command])
+  async run(spec: ExecSpec, options?: ExecRunOptions): Promise<ExecResult> {
+    return await this.runArgv(spec, ['bash', '-c', spec.command], options)
   }
 
   start(spec: ExecSpec): ExecProcess {
@@ -362,7 +363,7 @@ class LocalBashExecutor implements ExecService {
     this.running.clear()
   }
 
-  private async runArgv(spec: ExecSpec, argv: string[]): Promise<ExecResult> {
+  private async runArgv(spec: ExecSpec, argv: string[], options?: ExecRunOptions): Promise<ExecResult> {
     if (spec.signal?.aborted) {
       // 还没起就被取消: 不 spawn, 直接给一个干净的中断结果
       return {
@@ -378,6 +379,21 @@ class LocalBashExecutor implements ExecService {
 
     const spawned = this.spawnArgv(spec, argv)
     this.running.add(spawned)
+
+    let lastProgress = ''
+    const progressTimer = options?.onProgress
+      ? setInterval(() => {
+          try {
+            const read = toExecRead(spawned.stdout.read(0), spawned.stderr.read(0))
+            if (!read.delta || read.delta === lastProgress) return
+            lastProgress = read.delta
+            options.onProgress?.(read)
+          } catch {
+            /* 进度只是增强，任何异常都不能影响主执行 */
+          }
+        }, Math.max(50, Math.floor(options.progressIntervalMs ?? 120)))
+      : undefined
+    progressTimer?.unref()
 
     let timedOut = false
     let aborted = false
@@ -408,6 +424,14 @@ class LocalBashExecutor implements ExecService {
       if (outcome.error) {
         throw new ExecError(EXEC_CODE.SPAWN_FAILED, `启动失败: ${outcome.error.message}`)
       }
+      if (options?.onProgress) {
+        try {
+          const finalRead = toExecRead(spawned.stdout.read(0), spawned.stderr.read(0))
+          if (finalRead.delta && finalRead.delta !== lastProgress) options.onProgress(finalRead)
+        } catch {
+          /* 最终进度失败不影响结果 */
+        }
+      }
       return {
         exitCode: outcome.code,
         signal: outcome.signal,
@@ -419,6 +443,7 @@ class LocalBashExecutor implements ExecService {
       }
     } finally {
       clearTimeout(timer)
+      if (progressTimer) clearInterval(progressTimer)
       for (const t of graceTimers) clearTimeout(t)
       spec.signal?.removeEventListener('abort', onAbort)
       this.running.delete(spawned)

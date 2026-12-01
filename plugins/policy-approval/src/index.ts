@@ -73,6 +73,8 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const off = ctx.on(
     'tools/pre-execute',
     (call: ToolCall, def: ToolDef, next: () => Promise<PreDecision>): Promise<PreDecision> | PreDecision => {
+      // 框架内部动作（自动脚手架）已由调用方绑定当前会话，不进入用户审批。
+      if (call.internal === true) return next()
       // **每次现读**: 模式可以在设置页里改, 改完下一次工具调用就按新的判
       const mode = (call.sessionId ? session?.permissionOf(call.sessionId) : undefined) ?? sandboxMode(ctx)
       if (mode === 'full') {
