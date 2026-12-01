@@ -59,3 +59,12 @@ export interface ThemeContribution {
   /** alias → 色值 */
   tokens: Record<string, string>
 }
+
+/* ── 功能型插件通用页面壳 ── */
+export {
+  defineSidebarFeature,
+  mountSidebarFeature,
+  type MountSidebarFeatureInput,
+  type SidebarFeature,
+  type SidebarFeatureViewProps,
+} from './feature.tsx'

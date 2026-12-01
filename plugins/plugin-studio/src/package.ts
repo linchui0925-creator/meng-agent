@@ -25,6 +25,13 @@ export async function packPlugin(directory: string, destination: string): Promis
       stdio: 'pipe',
       maxBuffer: 4 * 1024 * 1024,
     })
+  } catch (error) {
+    const row = error && typeof error === 'object' ? error as { message?: unknown; stdout?: unknown; stderr?: unknown } : {}
+    const message = typeof row.message === 'string' ? row.message : String(error)
+    const stdout = Buffer.isBuffer(row.stdout) ? row.stdout.toString('utf8') : typeof row.stdout === 'string' ? row.stdout : ''
+    const stderr = Buffer.isBuffer(row.stderr) ? row.stderr.toString('utf8') : typeof row.stderr === 'string' ? row.stderr : ''
+    const detail = [stderr, stdout].map((item) => item.trim()).filter(Boolean).join('\n')
+    throw new Error(`插件打包失败: ${message}${detail ? `\n${detail.slice(-8000)}` : ''}`)
   } finally {
     restore()
   }
@@ -132,16 +139,38 @@ function sanitizeWorkspaceProtocols(dir: string): () => void {
 }
 
 function packageVersion(id: string): string {
-  const require = createRequire(import.meta.url)
-  let entry = require.resolve(id)
-  while (!existsSync(join(entry, 'package.json'))) {
-    const parent = dirname(entry)
-    if (parent === entry) throw new Error(`找不到依赖版本: ${id}`)
-    entry = parent
-  }
+  const entry = resolveDependencyEntry(id)
   const pkg = JSON.parse(readFileSync(join(entry, 'package.json'), 'utf8')) as { version?: unknown }
   if (typeof pkg.version !== 'string' || !pkg.version) throw new Error(`依赖没有版本: ${id}`)
   return pkg.version
+}
+
+function resolveDependencyEntry(id: string): string {
+  let entry: string
+  try {
+    entry = createRequire(import.meta.url).resolve(id)
+  } catch (original) {
+    let dir = import.meta.dirname
+    while (true) {
+      if (existsSync(join(dir, 'pnpm-workspace.yaml'))) {
+        try {
+          entry = createRequire(join(dir, 'apps/web/package.json')).resolve(id)
+          break
+        } catch {
+          throw original
+        }
+      }
+      const parent = dirname(dir)
+      if (parent === dir) throw original
+      dir = parent
+    }
+  }
+  while (!existsSync(join(entry, 'package.json'))) {
+    const parent = dirname(entry)
+    if (parent === entry) throw new Error(`找不到依赖: ${id}`)
+    entry = parent
+  }
+  return entry
 }
 
 function linkDependencies(dir: string): void {
@@ -162,8 +191,7 @@ function linkDependencies(dir: string): void {
 }
 
 function linkPeer(dir: string, id: string): void {
-  const require = createRequire(import.meta.url)
-  let entry = require.resolve(id)
+  let entry = resolveDependencyEntry(id)
   while (!existsSync(join(entry, 'package.json'))) {
     const parent = dirname(entry)
     if (parent === entry) throw new Error(`找不到宿主依赖: ${id}`)

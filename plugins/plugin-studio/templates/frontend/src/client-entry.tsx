@@ -19,10 +19,10 @@ __MENG_LOADER__.load({
       style.textContent = css
       document.head.appendChild(style)
       const off = slots.register('{{id}}', {
-        name: 'settings.section',
+        name: '{{slot}}',
         component: Panel,
         order: 900,
-        meta: { label: '{{id}}', group: '插件', origin: 'external' },
+        meta: { label: {{slotLabelJson}}, group: '插件', origin: 'external' },
       })
       return () => {
         off()

@@ -1,7 +1,7 @@
 /**
  * 界面入口 —— **编排者, 不是布局**。
  *
- * 它做的只有三件事: 持有会话状态 / 订阅下行事件 / 把一份 `LayoutApi` 交给 `layout.root`。
+ * 它做的只有三件事: 持有会话状态 / 订阅下行事件 / 把一份 `LayoutApi` 交给 `root`。
  * 侧栏、会话区、输入框全在 fallback(内置实现)里, 也就是**全部可被插件替换**。
  *
  * 为什么状态在这里而不是在布局里: 布局是可替换的, 会话状态不是。
@@ -52,6 +52,7 @@ import { createStreamBatcher } from './stream-batcher.ts'
 import { applyTheme, toggleTheme, type ResolvedTheme } from '../theme.ts'
 import { readPrefs, updatePrefs, type Prefs, type ThemeMode } from '../prefs.ts'
 import { applyPresentation } from '../presentation.ts'
+import { isPluginRouteHash, pluginRouteFromHash, pluginRouteHash } from './plugin-route.ts'
 
 type EffortCapability = {
   options: ReasoningEffort[]
@@ -64,6 +65,7 @@ type ComposerDraft = {
 }
 
 const REASONING_EFFORTS: readonly ReasoningEffort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
 
 function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return typeof value === 'string' && (REASONING_EFFORTS as readonly string[]).includes(value)
@@ -95,6 +97,23 @@ export function App({ transport, slots, fixture, auto, notify }: AppProps) {
 
   const [connection, setConnection] = useState<ConnectionState>(transport.state())
   const [view, setView] = useState<'chat' | 'tasks'>('chat')
+  const [pluginRoute, setPluginRoute] = useState<string | undefined>(() => pluginRouteFromHash(globalThis.location.hash))
+  useEffect(() => {
+    const onHashChange = () => setPluginRoute(pluginRouteFromHash(globalThis.location.hash))
+    globalThis.addEventListener('hashchange', onHashChange)
+    return () => globalThis.removeEventListener('hashchange', onHashChange)
+  }, [])
+  const openPluginRoute = useCallback((route: string) => {
+    setPluginRoute(route)
+    const next = pluginRouteHash(route)
+    if (globalThis.location.hash !== next) globalThis.location.hash = next
+  }, [])
+  const closePluginRoute = useCallback(() => {
+    setPluginRoute(undefined)
+    if (isPluginRouteHash(globalThis.location.hash)) {
+      globalThis.history.replaceState(null, '', `${globalThis.location.pathname}${globalThis.location.search}`)
+    }
+  }, [])
   const [sessionId, setSessionId] = useState<string>()
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const sessionsRef = useRef<SessionSummary[]>([])
@@ -1666,7 +1685,10 @@ ${payload.error.slice(0, 160)}`
 
   const api: LayoutApi = {
     view,
-    onViewChange: (next) => setView(next),
+    onViewChange: (next) => {
+      closePluginRoute()
+      setView(next)
+    },
     taskCenter: (
       <TaskCenter
         invoke={(op, payload) => transport.invoke(op, payload)}
@@ -1709,6 +1731,11 @@ ${payload.error.slice(0, 160)}`
     onThemeChange: setThemeMode,
     /** 打开设置页。入口在标题栏（齿轮）, 但「开了」这个状态归宿主 */
     onOpenSettings: () => setSettingsOpen(true),
+    pluginView: {
+      ...(pluginRoute ? { route: pluginRoute } : {}),
+      open: openPluginRoute,
+      close: closePluginRoute,
+    },
     onNewWorkspace: openWorkspacePicker,
     composer,
     // 卡片画在输入框正上方 (布局负责画, 状态在宿主)
@@ -1785,7 +1812,7 @@ ${payload.error.slice(0, 160)}`
           - `overlay` 是 B 方案的全部实现: 设置页上台时 fallback **仍然挂载**,
             只是 display:none —— 会话流的 DOM、滚动位置、草稿全活着, 返回即原样。
             (不用 overlay 的话 fallback 会被卸载, 落点就丢了。)
-          - 为什么不做成 layout.root 的一个候选: layout.root 是 single, 被顶掉 =
+          - 为什么不把设置页做成内置 root 的候选: root 是 single, 被顶掉 =
             内置布局卸载, 会话流跟着死, 正是上面要避免的事。
           - fallback 不经注册表: 注册表炸了 / 设置插件全挂, 界面照样画得出来。
         */}
@@ -1794,7 +1821,7 @@ ${payload.error.slice(0, 160)}`
           owner={settingsView}
           overlay
           fallback={
-            <Slot name="layout.root" props={api} fallback={<BuiltinLayout {...api} />} />
+            <Slot name="root" props={api} fallback={<BuiltinLayout {...api} />} />
           }
         />
 

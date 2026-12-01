@@ -6,7 +6,7 @@ export const STUDIO_STEP_NAMES = [
   '打包分发',
   '隔离验证',
   '安装到 profile',
-  '重启后页面验收',
+  '页面验收',
 ] as const
 
 export type StudioStepName = typeof STUDIO_STEP_NAMES[number]

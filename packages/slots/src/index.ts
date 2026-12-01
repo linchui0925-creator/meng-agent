@@ -334,7 +334,9 @@ interface Item {
 
 export function createSlotRegistry(options: SlotRegistryOptions = {}): SlotRegistry {
   const strict = options.strict ?? true
-  const decls = new Map<string, SlotDef>()
+  // DSH 同款：root 是框架唯一预置的根插槽，不靠宿主再声明。
+  // 插件需要完整接管渲染树时注册 root；需要在现有壳内扩展时使用普通 slot。
+  const decls = new Map<string, SlotDef>([['root', { kind: 'single', scope: 'root' }]])
   const items = new Map<string, Item[]>()
   /** 等声明的队列: slot 名 → 待触发回调 */
   const waiters = new Map<string, Set<(def: SlotDef) => void>>()

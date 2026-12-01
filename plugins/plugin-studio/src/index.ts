@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, relative, resolve } from 'node:path'
 import { defineInvariant, type Ctx, type StatusGraph } from '@meng/core'
 import { buildPlugin } from './build.ts'
 import { packPlugin, verifyPlugin, verifyPluginPackage } from './package.ts'
@@ -13,9 +13,10 @@ import { MarketOperations } from './market.ts'
 import { addTrustedKey, generateSigningKey, signArchive, writeSignature } from './signing.ts'
 import { scaffoldPlugin } from './scaffold.ts'
 import type { AdapterKind } from './manifest.ts'
-import type { PluginKind } from './types.ts'
+import type { FrontendUiMode, PluginKind } from './types.ts'
 import { validatePlugin } from './validate.ts'
 import { advanceStudioWorkflow, initialStudioWorkflow, isStudioWorkflow, type StudioStep, type StudioStepName } from './workflow.ts'
+import type { PluginRow } from '@meng/modules'
 
 export { buildPlugin } from './build.ts'
 export { packPlugin, verifyPlugin, verifyPluginPackage } from './package.ts'
@@ -32,6 +33,7 @@ export type {
   PackResult,
   PluginKind,
   ScaffoldOptions,
+  FrontendUiMode,
   ScaffoldResult,
   ValidationResult,
   VerifyResult,
@@ -71,6 +73,8 @@ interface Prompt {
 
 interface Web {
   op(name: string, handler: (payload: Record<string, unknown>) => unknown): () => void
+  pluginRoot(id: string, dir: string): () => void
+  broadcast(type: string, payload?: unknown, meta?: { sessionId?: string; runId?: string }): void
 }
 
 interface Platform {
@@ -79,11 +83,6 @@ interface Platform {
 
 interface ProfileRuntime {
   plugins?: Array<{ pluginId?: string }>
-}
-
-interface StudioSession {
-  read(sessionId: string): Array<{ type: string; data: unknown }>
-  append(sessionId: string, type: 'todo/write', data: { todos: StudioStep[] }): unknown
 }
 
 const writeSchema = {
@@ -96,6 +95,16 @@ const writeSchema = {
   additionalProperties: false,
 }
 
+export function isInstallEvidenceEvent(event: { type: string; data: unknown }): boolean {
+  if (event.type !== 'tool/completed' || !event.data || typeof event.data !== 'object') return false
+  const data = event.data as { tool?: unknown; ok?: unknown }
+  return data.ok === true && (
+    data.tool === 'studio_finish' ||
+    data.tool === 'studio_install' ||
+    data.tool === 'studio_install_package'
+  )
+}
+
 export function apply(ctx: Ctx): void {
   const tools = ctx.get<Tools>('tools')
   const prompt = ctx.get<Prompt>('prompt')
@@ -103,40 +112,66 @@ export function apply(ctx: Ctx): void {
   const graph = ctx.get<StatusGraph>('graph')
   const platform = ctx.get<Platform>('platform')
   const profileRuntime = ctx.get<ProfileRuntime>('plugin-profile')
-  const studioSession = ctx.get<StudioSession>('session')
+  const workflows = new Map<string, { label: string; steps: StudioStep[] }>()
   const externalIds = new Set((profileRuntime?.plugins ?? []).flatMap((item) => typeof item.pluginId === 'string' ? [item.pluginId] : []))
   if (!tools || !prompt || !web) throw new Error('需要 tools、prompt 与 web 能力面')
 
-  const readWorkflow = (call: { sessionId?: string } | undefined, label: string): StudioStep[] | undefined => {
-    if (!studioSession || !call?.sessionId) return undefined
-    const events = studioSession.read(call.sessionId)
-    for (let i = events.length - 1; i >= 0; i--) {
-      const event = events[i]
-      if (event?.type !== 'todo/write') continue
-      const raw = (event.data as { todos?: unknown }).todos
-      if (!Array.isArray(raw)) return undefined
-      const steps = raw.flatMap((item): StudioStep[] => {
-        if (!item || typeof item !== 'object') return []
-        const row = item as { content?: unknown; status?: unknown }
-        if (typeof row.content !== 'string') return []
-        if (row.status !== 'pending' && row.status !== 'in_progress' && row.status !== 'completed') return []
-        return [{ content: row.content, status: row.status }]
-      })
-      return isStudioWorkflow(steps, label) ? steps : undefined
+  const hotClientOffs = new Map<string, () => void>()
+  const hotAdd = (installed: import('./install.ts').InstallResult): boolean => {
+    if (!installed.client) return false
+    hotClientOffs.get(installed.pluginId)?.()
+    hotClientOffs.set(installed.pluginId, web.pluginRoot(installed.pluginId, installed.client.dir))
+    const platforms = installed.client.platforms?.filter((item): item is 'web' | 'desktop' | 'mobile' => item === 'web' || item === 'desktop' || item === 'mobile')
+    const row: PluginRow = {
+      id: installed.pluginId,
+      url: `/plugins/${installed.pluginId}/client.js?v=${encodeURIComponent(installed.version)}`,
+      platforms: platforms?.length ? platforms : ['web', 'desktop', 'mobile'],
+      inject: [],
+      immediately: installed.client.immediately === true,
+      origin: 'external',
     }
-    return undefined
+    web.broadcast('plugin/runtime-add', { plugin: row, version: installed.version })
+    return true
+  }
+  const hotRemove = (pluginId: string, version?: string): void => {
+    hotClientOffs.get(pluginId)?.()
+    hotClientOffs.delete(pluginId)
+    web.broadcast('plugin/runtime-remove', { id: pluginId, ...(version ? { version } : {}) })
+  }
+  ctx.effect(() => () => {
+    for (const off of hotClientOffs.values()) off()
+    hotClientOffs.clear()
+  })
+
+  const session = ctx.get<{ read(sessionId: string): Array<{ seq: number; type: string; data: unknown }>; workspaceOf?(sessionId: string): string | undefined }>('session')
+  const workspacePath = (raw: string, call: { sessionId?: string } | undefined): string => {
+    const workspace = call?.sessionId ? session?.workspaceOf?.(call.sessionId) : undefined
+    const root = resolve(workspace ?? process.cwd())
+    const target = resolve(root, raw)
+    const rel = relative(root, target)
+    if (rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
+      throw new Error(`插件工坊路径必须位于当前工作区: ${raw}`)
+    }
+    return target
+  }
+  // Studio workflow 是插件工坊自己的阶段状态，不是主任务 Todo。
+  // 写进 todo/write 会覆盖模型计划并造成 plan/acceptance 丢失。
+  const readWorkflow = (call: { sessionId?: string } | undefined, label: string): StudioStep[] | undefined => {
+    if (!call?.sessionId) return undefined
+    const saved = workflows.get(call.sessionId)
+    return saved?.label === label ? saved.steps : undefined
   }
 
-  const writeWorkflow = (call: { sessionId?: string } | undefined, steps: StudioStep[]): StudioStep[] => {
-    if (studioSession && call?.sessionId) studioSession.append(call.sessionId, 'todo/write', { todos: steps })
+  const writeWorkflow = (call: { sessionId?: string } | undefined, label: string, steps: StudioStep[]): StudioStep[] => {
+    if (call?.sessionId) workflows.set(call.sessionId, { label, steps })
     return steps
   }
 
   const startWorkflow = (call: { sessionId?: string } | undefined, label: string): StudioStep[] =>
-    writeWorkflow(call, initialStudioWorkflow(label))
+    writeWorkflow(call, label, initialStudioWorkflow(label))
 
   const advanceWorkflow = (call: { sessionId?: string } | undefined, label: string, step: StudioStepName): StudioStep[] =>
-    writeWorkflow(call, advanceStudioWorkflow(readWorkflow(call, label) ?? [], label, step))
+    writeWorkflow(call, label, advanceStudioWorkflow(readWorkflow(call, label) ?? [], label, step))
 
   const nextOf = (steps: StudioStep[]): string =>
     steps.find((item) => item.status === 'in_progress')?.content ?? '等待用户验收'
@@ -160,7 +195,10 @@ export function apply(ctx: Ctx): void {
       const store = new ProfileStore(directory)
       store.init()
       const plugins = store.list()
-      return result('profile 插件清单', { directory, plugins })
+      const lines = plugins.length
+        ? plugins.map((item) => `${item.name}@${item.version || '?'} ${item.enabled ? 'enabled' : 'disabled'}`)
+        : ['(empty)']
+      return result(`profile 插件清单\nprofile: ${directory}\n${lines.join('\n')}`, { directory, plugins })
     },
   })
   register({
@@ -473,15 +511,40 @@ export function apply(ctx: Ctx): void {
       additionalProperties: false,
     },
     handler: async (args, _ctx, call) => guardAsync(args, async () => {
-      const archive = text(args.archive)
+      const archive = workspacePath(text(args.archive), call)
       const installed = await installArchive(profileDir({}), archive, {
         ...(optional(args.expectedSha256) ? { expectedSha256: optional(args.expectedSha256) } : {}),
         ...(optional(args.signature) ? { signature: optional(args.signature) } : {}),
         ...(optional(args.trustStore) ? { trustStore: optional(args.trustStore) } : {}),
         ...(args.requireSignature === true ? { requireSignature: true } : {}),
       })
+      const hot = hotAdd(installed)
       const workflow = advanceWorkflow(call, basename(archive).replace(/\.tgz$/i, ''), '安装到 profile')
-      return result(`插件已安装到运行中梦的 profile，重启梦后生效；下一步：${nextOf(workflow)}`, { ...installed, workflow, next: nextOf(workflow) })
+      const clientUrl = installed.client ? `/plugins/${installed.pluginId}/client.js` : ''
+      const runtime = hot ? 'hot-injected' : 'restart-required'
+      return result(
+        [
+          '插件安装完成：status=installed',
+          `plugin_id=${installed.pluginId}`,
+          `version=${installed.version}`,
+          `enabled=${installed.enabled}`,
+          `runtime=${runtime}`,
+          `profile=${installed.profile}`,
+          ...(clientUrl ? [`client_url=${clientUrl}`] : []),
+          '安装结果可以直接作为安装证据；只有存在具体未确认项时才需要额外检查。',
+          `下一步：${nextOf(workflow)}`,
+        ].join('\n'),
+        {
+          ...installed,
+          installed: true,
+          status: 'installed',
+          hot,
+          runtime,
+          workflow,
+          next: nextOf(workflow),
+          ...(clientUrl ? { clientUrl } : {}),
+        },
+      )
     }),
   })
   register({
@@ -507,7 +570,7 @@ export function apply(ctx: Ctx): void {
       additionalProperties: false,
     },
     handler: async (args, _ctx, call) => guardAsync(args, async () => {
-      const archive = text(args.archive)
+      const archive = workspacePath(text(args.archive), call)
       const installed = await installPackage(profileDir({}), archive, {
         ...(args.allowNetwork === true ? { allowNetwork: true } : {}),
         ...(optional(args.npmCache) ? { npmCache: optional(args.npmCache) } : {}),
@@ -518,8 +581,101 @@ export function apply(ctx: Ctx): void {
         ...(optional(args.trustStore) ? { trustStore: optional(args.trustStore) } : {}),
         ...(args.requireSignature === true ? { requireSignature: true } : {}),
       })
+      const hot = hotAdd(installed)
       const workflow = advanceWorkflow(call, basename(archive).replace(/\.tgz$/i, ''), '安装到 profile')
-      return result(`插件及依赖已安装到运行中梦的 profile，重启梦后生效；下一步：${nextOf(workflow)}`, { ...installed, workflow, next: nextOf(workflow) })
+      const clientUrl = installed.client ? `/plugins/${installed.pluginId}/client.js` : ''
+      const runtime = hot ? 'hot-injected' : 'restart-required'
+      return result(
+        [
+          '插件安装完成：status=installed',
+          `plugin_id=${installed.pluginId}`,
+          `version=${installed.version}`,
+          `enabled=${installed.enabled}`,
+          `runtime=${runtime}`,
+          `profile=${installed.profile}`,
+          ...(clientUrl ? [`client_url=${clientUrl}`] : []),
+          '安装结果可以直接作为安装证据；只有存在具体未确认项时才需要额外检查。',
+          `下一步：${nextOf(workflow)}`,
+        ].join('\n'),
+        {
+          ...installed,
+          installed: true,
+          status: 'installed',
+          hot,
+          runtime,
+          workflow,
+          next: nextOf(workflow),
+          ...(clientUrl ? { clientUrl } : {}),
+        },
+      )
+    }),
+  })
+  register({
+    name: 'studio_finish',
+    description: '一次完成插件校验、构建、打包、隔离验证、安装和前端热注入；失败时返回具体阶段与原因',
+    mutates: true,
+    timeoutMs: 180_000,
+    parameters: {
+      type: 'object',
+      properties: {
+        directory: { type: 'string', description: '插件目录' },
+        destination: { type: 'string', description: '可选 tgz 输出目录；缺省为 <directory>/dist-package' },
+        confirm: { type: 'boolean' },
+      },
+      required: ['directory', 'confirm'],
+      additionalProperties: false,
+    },
+    handler: async (args, _ctx, call) => guardAsync(args, async () => {
+      const directory = workspacePath(text(args.directory), call)
+      const destination = optional(args.destination) ? workspacePath(optional(args.destination)!, call) : join(directory, 'dist-package')
+      const sourceCheck = validatePlugin(directory, { built: false })
+      if (!sourceCheck.ok) {
+        const message = sourceCheck.errors.join('\n') || '源码校验失败'
+        return failure(new Error(`stage=source-validate\n${message}`))
+      }
+      const built = await buildPlugin(directory)
+      const builtCheck = validatePlugin(directory)
+      if (!builtCheck.ok) {
+        const message = builtCheck.errors.join('\n') || '构建产物校验失败'
+        return failure(new Error(`stage=built-validate\n${message}`))
+      }
+      const packed = await packPlugin(directory, destination)
+      const verified = await verifyPluginPackage(packed.file)
+      if (!verified.ok) {
+        const message = verified.details.join('\n') || '隔离验证失败'
+        return failure(new Error(`stage=verify\n${message}`))
+      }
+      const installed = await installArchive(profileDir({}), packed.file)
+      const hot = hotAdd(installed)
+      const workflow = advanceWorkflow(call, basename(directory), '安装到 profile')
+      const clientUrl = installed.client ? `/plugins/${installed.pluginId}/client.js` : ''
+      const runtime = hot ? 'hot-injected' : 'restart-required'
+      return result(
+        [
+          '插件交付完成：status=installed',
+          `plugin_id=${installed.pluginId}`,
+          `version=${installed.version}`,
+          `enabled=${installed.enabled}`,
+          `runtime=${runtime}`,
+          `profile=${installed.profile}`,
+          ...(clientUrl ? [`client_url=${clientUrl}`] : []),
+          `archive=${packed.file}`,
+          '安装结果可以直接作为权威证据；只有存在具体未确认项时才需要额外检查。',
+          `下一步：${nextOf(workflow)}`,
+        ].join('\n'),
+        {
+          ...installed,
+          installed: true,
+          status: 'installed',
+          hot,
+          runtime,
+          clientUrl: clientUrl || undefined,
+          archive: packed.file,
+          built,
+          workflow,
+          next: nextOf(workflow),
+        },
+      )
     }),
   })
   register({
@@ -535,9 +691,11 @@ export function apply(ctx: Ctx): void {
       required: ['name', 'confirm'],
       additionalProperties: false,
     },
-    handler: (args) => guard(args, () =>
-      result('插件已卸载，用户数据保留；重启梦后生效', uninstallPlugin(profileDir({}), text(args.name))),
-    ),
+    handler: (args) => guard(args, () => {
+      const removed = uninstallPlugin(profileDir({}), text(args.name))
+      hotRemove(removed.pluginId, removed.version)
+      return result('插件已卸载，用户数据保留；前端入口已实时移除', removed)
+    }),
   })
   register({
     name: 'studio_rollback',
@@ -571,6 +729,9 @@ export function apply(ctx: Ctx): void {
         description: { type: 'string' },
         output: { type: 'string' },
         source: { type: 'string', description: '可选外部源码路径，只读，不复制' },
+        slot: { type: 'string', description: '前端 slot；默认 settings.section' },
+        slotLabel: { type: 'string', description: 'slot 菜单显示名；默认插件 id' },
+        uiMode: { type: 'string', enum: ['feature', 'slot'], description: '前端形态：feature=侧栏入口+页面壳；slot=直接挂自由 UI' },
         confirm: { type: 'boolean' },
       },
       required: ['id', 'output', 'confirm'],
@@ -580,13 +741,16 @@ export function apply(ctx: Ctx): void {
       const id = text(args.id)
       const created = scaffoldPlugin({
         id,
-        output: text(args.output),
+        output: workspacePath(text(args.output), call),
         packageName: optional(args.packageName),
         kind: (optional(args.kind) ?? 'backend') as PluginKind,
         adapter: optional(args.adapter) as AdapterKind | undefined,
         sourcePackage: optional(args.sourcePackage),
         description: optional(args.description),
         source: optional(args.source),
+        slot: optional(args.slot),
+        slotLabel: optional(args.slotLabel),
+        uiMode: optional(args.uiMode) as FrontendUiMode | undefined,
       })
       const workflow = startWorkflow(call, id)
       return result(`插件骨架已创建；下一步：${nextOf(workflow)}`, { ...created, workflow, next: nextOf(workflow) })
@@ -607,6 +771,9 @@ export function apply(ctx: Ctx): void {
         description: { type: 'string' },
         source: { type: 'string' },
         output: { type: 'string' },
+        slot: { type: 'string', description: '前端 slot；默认 settings.section' },
+        slotLabel: { type: 'string', description: 'slot 菜单显示名；默认插件 id' },
+        uiMode: { type: 'string', enum: ['feature', 'slot'], description: '前端形态：feature=侧栏入口+页面壳；slot=直接挂自由 UI' },
         confirm: { type: 'boolean' },
       },
       required: ['id', 'source', 'output', 'confirm'],
@@ -617,13 +784,16 @@ export function apply(ctx: Ctx): void {
       const id = text(args.id)
       const created = scaffoldPlugin({
         id,
-        output: text(args.output),
+        output: workspacePath(text(args.output), call),
         packageName: optional(args.packageName),
         kind: (optional(args.kind) ?? 'fullstack') as PluginKind,
         adapter: (optional(args.adapter) ?? 'library') as AdapterKind,
         sourcePackage: optional(args.sourcePackage),
         description: optional(args.description),
         source: text(args.source),
+        slot: optional(args.slot),
+        slotLabel: optional(args.slotLabel),
+        uiMode: optional(args.uiMode) as FrontendUiMode | undefined,
       })
       const workflow = startWorkflow(call, id)
       return result(`适配骨架已创建；下一步：${nextOf(workflow)}`, { ...created, workflow, next: nextOf(workflow) })
@@ -642,9 +812,12 @@ export function apply(ctx: Ctx): void {
       additionalProperties: false,
     },
     handler: (args, _ctx, call) => {
-      const directory = text(args.directory)
+      const directory = workspacePath(text(args.directory), call)
       const report = validatePlugin(directory, { built: args.built !== false })
-      if (!report.ok) return { ok: false, text: report.errors.join('\n'), value: report }
+      if (!report.ok) {
+        const message = report.errors.join('\n') || '插件规范校验失败，但没有返回具体错误'
+        return { ok: false, text: message, error: message, value: report }
+      }
       const workflow = advanceWorkflow(call, basename(directory), '规范校验')
       return { ok: true, text: `插件规范校验通过；下一步：${nextOf(workflow)}`, value: { ...report, workflow, next: nextOf(workflow) } }
     },
@@ -656,7 +829,7 @@ export function apply(ctx: Ctx): void {
     timeoutMs: 120_000,
     parameters: writeSchema,
     handler: async (args, _ctx, call) => guardAsync(args, async () => {
-      const directory = text(args.directory)
+      const directory = workspacePath(text(args.directory), call)
       const built = await buildPlugin(directory)
       const workflow = advanceWorkflow(call, basename(directory), '构建插件')
       return result(`插件构建完成；下一步：${nextOf(workflow)}`, { ...built, workflow, next: nextOf(workflow) })
@@ -678,8 +851,8 @@ export function apply(ctx: Ctx): void {
       additionalProperties: false,
     },
     handler: async (args, _ctx, call) => guardAsync(args, async () => {
-      const directory = text(args.directory)
-      const packed = await packPlugin(directory, text(args.destination))
+      const directory = workspacePath(text(args.directory), call)
+      const packed = await packPlugin(directory, workspacePath(text(args.destination), call))
       const workflow = advanceWorkflow(call, basename(directory), '打包分发')
       return result(`分发包已生成；下一步：${nextOf(workflow)}`, { ...packed, workflow, next: nextOf(workflow) })
     }),
@@ -702,12 +875,16 @@ export function apply(ctx: Ctx): void {
     handler: async (args, _ctx, call) => guardAsync(args, async () => {
       if (!args.directory && !args.archive) throw new Error('directory 与 archive 至少提供一个')
       const report = args.archive
-        ? await verifyPluginPackage(text(args.archive))
-        : await verifyPlugin(text(args.directory))
-      if (!report.ok) return { ok: false, text: report.details.join('\n'), value: report }
-      const label = args.directory ? basename(text(args.directory)) : basename(text(args.archive)).replace(/\.tgz$/i, '')
+        ? await verifyPluginPackage(workspacePath(text(args.archive), call))
+        : await verifyPlugin(workspacePath(text(args.directory), call))
+      if (!report.ok) {
+        const message = report.details.join('\n') || '插件隔离验证失败，但没有返回具体错误'
+        return { ok: false, text: message, error: message, value: report }
+      }
+      const label = args.directory ? basename(workspacePath(text(args.directory), call)) : basename(workspacePath(text(args.archive), call)).replace(/\.tgz$/i, '')
       const workflow = advanceWorkflow(call, label, '隔离验证')
-      return { ok: true, text: `隔离验证通过；下一步：${nextOf(workflow)}`, value: { ...report, workflow, next: nextOf(workflow) } }
+      const details = report.details.length ? `\n${report.details.join('\n')}` : ''
+      return { ok: true, text: `隔离验证通过。${details}\n下一步：${nextOf(workflow)}`, value: { ...report, workflow, next: nextOf(workflow) } }
     }),
   })
   const profileDir = (payload: Record<string, unknown>): string => {
@@ -739,7 +916,7 @@ export function apply(ctx: Ctx): void {
   }))
   registerWeb('pluginMarket.install', async (payload) => {
     confirm(payload)
-    return await market(payload).install({
+    const installed = await market(payload).install({
       ...(optional(payload.source) ? { source: optional(payload.source) } : {}),
       ...(optional(payload.sourceId) ? { sourceId: optional(payload.sourceId) } : {}),
       pluginId: text(payload.pluginId),
@@ -750,10 +927,14 @@ export function apply(ctx: Ctx): void {
       ...(payload.requireSignature === true ? { requireSignature: true as const } : {}),
       ...(isRecord(payload.revocations) ? { revocations: payload.revocations } : {}),
     })
+    const hot = hotAdd(installed)
+    return { ...installed, hot }
   })
   registerWeb('pluginMarket.uninstall', (payload) => {
     confirm(payload)
-    return market(payload).uninstall(text(payload.name))
+    const removed = market(payload).uninstall(text(payload.name))
+    hotRemove(removed.pluginId, removed.version)
+    return { ...removed, hot: true }
   })
   registerWeb('pluginMarket.plugin.set', (payload) => {
     confirm(payload)
@@ -827,7 +1008,7 @@ export const invariant = defineInvariant('@meng/plugin-studio', [{
   id: 'tools-ready',
   run(ctx) {
     const tools = ctx.get<Tools>('tools')
-    const required = ['studio_create', 'studio_adapt', 'studio_validate', 'studio_build', 'studio_pack', 'studio_verify']
+    const required = ['studio_create', 'studio_adapt', 'studio_validate', 'studio_build', 'studio_pack', 'studio_verify', 'studio_finish']
     if (!tools || required.some((id) => !tools.list().some((tool) => tool.name === id))) {
       throw new Error('插件工坊工具未完整注册')
     }
@@ -840,7 +1021,7 @@ function studioPrompt(): string {
 外部源码只读，不覆盖原目录，不复制密钥。先判断项目形态：library / cli / http / sidecar / mcp / ui，再选择对应适配器。
 必须在 package.json 的 meng.adapter 和 adapter.manifest.yml 中写清 source、runtime、capabilities、compatibility 与 unsupported，不得声称未适配功能可用。
 后端能力通过 ctx.get(name) 注入，不直接 import 其他插件内部文件。前端共享 React 等宿主模块，样式标记 data-plugin，所有副作用可卸载。
-完成后依次 studio_validate、studio_build、studio_pack、studio_verify。验证只用 Mock，不调用真实付费模型。具体字段以 studio_spec 为准。`
+完成代码后优先调用 studio_finish，一次完成 source-validate、build、built-validate、pack、verify、install 和前端热注入；只有 studio_finish 失败需要分阶段诊断时才使用单独的 studio_* 工具。验证只用 Mock，不调用真实付费模型。studio_finish（或 studio_install）成功后会返回 status=installed、plugin_id、version、enabled、runtime、profile 和 client_url；这就是安装证据。runtime=hot-injected 表示前端已立即生效，不要说“需要重启”；runtime=restart-required 才提示重启。安装结果可以直接作为证据；只有存在具体未确认项时才需要检查 .meng/profile、宿主源码或 studio_profile_list。使用了 Todo 就更新，然后给用户最终验收说明。具体字段以 studio_spec 为准。`
 }
 
 function spec(): string {
@@ -874,8 +1055,13 @@ function confirm(args: Record<string, unknown>): void {
 }
 
 function failure(error: unknown): { ok: boolean; text: string; error: string } {
-  const message = error instanceof Error ? error.message : String(error)
-  return { ok: false, text: message, error: message }
+  const row = error && typeof error === 'object' ? error as { message?: unknown; stdout?: unknown; stderr?: unknown } : {}
+  const stdout = Buffer.isBuffer(row.stdout) ? row.stdout.toString('utf8') : typeof row.stdout === 'string' ? row.stdout : ''
+  const stderr = Buffer.isBuffer(row.stderr) ? row.stderr.toString('utf8') : typeof row.stderr === 'string' ? row.stderr : ''
+  const detail = [stderr, stdout].map((item) => item.trim()).filter(Boolean).join('\n')
+  const message = (typeof row.message === 'string' ? row.message : String(error)).trim() || detail || '插件工坊操作失败（未返回原因）'
+  const full = detail && !message.includes(detail) ? `${message}\n${detail.slice(-8000)}` : message
+  return { ok: false, text: full, error: full }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

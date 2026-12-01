@@ -1,7 +1,7 @@
 /**
  * 布局与输入框的**对外契约**。
  *
- * 为什么单独一份: `layout.root` / `composer` / `conversation.message` /
+ * 为什么单独一份: `root` / `composer` / `conversation.message` /
  * `conversation.tool` 都是「可被替换」的 slot, 替换者(插件)看到的 props
  * 必须是一份稳定的、与内置实现无关的类型。
  * 如果直接让插件吃 App 内部的 state, 内置实现一改字段插件就碎 ——
@@ -348,6 +348,15 @@ export type LayoutApi = {
   onToggleTheme: () => void
   /** 打开设置页。整窗层由宿主渲染, 布局只负责给入口 */
   onOpenSettings: () => void
+  /**
+   * 功能型插件的标准主区路由。
+   * 路由页在 main 内渲染，侧栏保持可见；关闭后回到原来的对话/任务视图。
+   */
+  pluginView: {
+    route?: string
+    open: (route: string) => void
+    close: () => void
+  }
   /** 侧栏与输入框共用同一个新建工作区入口 */
   onNewWorkspace: () => void
   composer: ComposerApi

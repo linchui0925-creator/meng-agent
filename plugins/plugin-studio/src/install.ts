@@ -1,6 +1,6 @@
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -8,6 +8,13 @@ import { ProfileStore, type ProfilePackage } from '@meng/plugin-manifest'
 import { readSignature, readTrustStore, verifyArchiveSignature } from './signing.ts'
 import { validatePlugin } from './validate.ts'
 import { verifyPluginPackage } from './package.ts'
+
+export interface ClientInstallInfo {
+  dir: string
+  platforms?: string[]
+  immediately?: boolean
+  slots?: string[]
+}
 
 export interface InstallResult {
   profile: string
@@ -18,6 +25,8 @@ export interface InstallResult {
   previousVersion?: string
   enabled: boolean
   sha256: string
+  /** 前端面存在时返回运行中热注入所需信息。 */
+  client?: ClientInstallInfo
 }
 
 export interface UninstallResult {
@@ -115,6 +124,7 @@ async function installArchiveUnlocked(profileDir: string, archive: string, optio
     cpSync(packageDir, staging, { recursive: true })
     renameSync(staging, target)
     store.add(name, version, { enabled: true })
+    const client = clientInfoOf(target, pkg)
     return {
       profile,
       name,
@@ -124,6 +134,7 @@ async function installArchiveUnlocked(profileDir: string, archive: string, optio
       ...(before ? { previousVersion: before.version } : {}),
       enabled: true,
       sha256,
+      ...(client ? { client } : {}),
     }
   } catch (error) {
     if (transaction) restoreTransaction(profile, transaction)
@@ -222,6 +233,7 @@ async function installPackageUnlocked(
       throw new Error(`安装结果不匹配: 期望 ${name}@${version}，实际 ${String(installedPkg.name)}@${String(installedPkg.version)}`)
     }
     store.add(name, spec, { enabled: true, version })
+    const client = clientInfoOf(target, installedPkg)
     return {
       profile,
       name,
@@ -231,6 +243,7 @@ async function installPackageUnlocked(
       ...(before ? { previousVersion: before.version } : {}),
       enabled: true,
       sha256,
+      ...(client ? { client } : {}),
     }
   } catch (error) {
     if (transaction) restoreTransaction(profile, transaction)
@@ -414,10 +427,56 @@ function readMeta(transaction: string): InstallMeta {
   return JSON.parse(readFileSync(file, 'utf8')) as InstallMeta
 }
 
-function readPackage(dir: string): Record<string, unknown> & { dependencies?: Record<string, unknown> } {
+interface PackageShape extends Record<string, unknown> {
+  dependencies?: Record<string, unknown>
+  exports?: unknown
+  meng?: {
+    client?: {
+      entry?: unknown
+      platforms?: unknown
+      immediately?: unknown
+      slots?: unknown
+    }
+  }
+}
+
+function readPackage(dir: string): PackageShape {
   const file = join(dir, 'package.json')
   if (!existsSync(file)) throw new Error(`插件包缺少 package.json: ${dir}`)
-  return JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> & { dependencies?: Record<string, unknown> }
+  return JSON.parse(readFileSync(file, 'utf8')) as PackageShape
+}
+
+function clientInfoOf(root: string, pkg: PackageShape): ClientInstallInfo | undefined {
+  const client = pkg.meng?.client
+  if (!client) return undefined
+  const entryRaw = typeof client.entry === 'string'
+    ? client.entry
+    : exportEntry(pkg.exports, './client') ?? './client/client.js'
+  const entry = resolve(root, entryRaw)
+  const rel = relative(root, entry)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`前端入口越界: ${entryRaw}`)
+  }
+  if (!existsSync(entry) || !statSync(entry).isFile()) throw new Error(`前端入口不存在: ${entryRaw}`)
+  if (basename(entry) !== 'client.js') throw new Error(`前端入口必须命名为 client.js: ${entryRaw}`)
+  return {
+    dir: dirname(entry),
+    ...(Array.isArray(client.platforms) ? { platforms: client.platforms.filter((item): item is string => typeof item === 'string') } : {}),
+    ...(typeof client.immediately === 'boolean' ? { immediately: client.immediately } : {}),
+    ...(Array.isArray(client.slots) ? { slots: client.slots.filter((item): item is string => typeof item === 'string') } : {}),
+  }
+}
+
+function exportEntry(exportsField: unknown, key: string): string | undefined {
+  if (!exportsField || typeof exportsField !== 'object' || Array.isArray(exportsField)) return undefined
+  const value = (exportsField as Record<string, unknown>)[key]
+  if (typeof value === 'string') return value
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const row = value as Record<string, unknown>
+  for (const field of ['import', 'default', 'require']) {
+    if (typeof row[field] === 'string') return row[field] as string
+  }
+  return undefined
 }
 
 function pluginIdOf(pkg: Record<string, unknown>): string {

@@ -69,7 +69,11 @@ export interface ShellHandle {
   /** 未激活的 entry 及原因 —— sweep 的产物 */
   failures: { id: string; reason: string }[]
   /** 全量可见性: 调试面板 / `meng graph` / 加载页共用一份 */
-  entries: EntryState[]
+  readonly entries: EntryState[]
+  /** 运行中追加或替换插件行。前端热注入走这里。 */
+  mount(rows: PluginRow[]): Promise<{ mounted: string[]; failures: { id: string; reason: string }[] }>
+  /** 运行中卸载插件，执行它的 disposer 并释放座位。 */
+  unmount(ids: readonly string[]): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -104,15 +108,16 @@ export async function bootShell(options: ShellBootOptions): Promise<ShellHandle>
 
   const rows = manifest.plugins.filter((row) => row.platforms.includes(platform))
   const list: Item[] = rows.map((row) => ({ row, state: { id: row.id, phase: 'idle' } }))
+  const mounted = new Set<Item>()
 
   const emit = (item: Item, phase: EntryPhase, extra?: Partial<EntryState>): void => {
     item.state = { ...item.state, phase, ...extra }
     onEntry?.(item.row.id, phase)
   }
 
-  const deadline = Date.now() + timeout
+  const bootDeadline = Date.now() + timeout
 
-  async function tryMount(item: Item): Promise<boolean> {
+  async function tryMount(item: Item, deadline = bootDeadline): Promise<boolean> {
     const { row } = item
     if (item.state.phase === 'active') return false
 
@@ -162,6 +167,7 @@ export async function bootShell(options: ShellBootOptions): Promise<ShellHandle>
     try {
       const off = await loaded.apply(ctx, config[row.id] ?? {})
       if (typeof off === 'function') ctx.effect(() => off)
+      mounted.add(item)
       emit(item, 'active', { missing: undefined, error: undefined })
       return true
     } catch (err) {
@@ -174,58 +180,89 @@ export async function bootShell(options: ShellBootOptions): Promise<ShellHandle>
     }
   }
 
-  // ── 段 1 · 装载 ──────────────────────────────────────────────
-  // 立即层串行: 它提供的是同步 require 边, inject 保护不到, 必须整个注册完才能创建别人
-  const immediate = list.filter((item) => item.row.immediately)
-  const deferred = list.filter((item) => !item.row.immediately)
-  for (const item of immediate) await tryMount(item)
-
-  // ── 段 2 · 静默(实为定点迭代) ─────────────────────────────────
-  // 重复扫描 pending 直到某一轮零进展 —— 收敛即停。
-  // 这一圈让 "行序不携带加载语义" 从注释变成事实: 依赖晚到也能被唤醒。
-  let sweeps = 0
-  for (; sweeps < maxSweeps; sweeps++) {
-    let progressed = false
-    for (const item of deferred) {
-      if (item.state.phase === 'active') continue
-      if (await tryMount(item)) progressed = true
+  async function sweep(items: readonly Item[], deadline: number): Promise<void> {
+    const immediate = items.filter((item) => item.row.immediately)
+    const deferred = items.filter((item) => !item.row.immediately)
+    for (const item of immediate) await tryMount(item, deadline)
+    for (let round = 0; round < maxSweeps; round++) {
+      let progressed = false
+      for (const item of deferred) {
+        if (item.state.phase === 'active' || item.state.phase === 'disposed') continue
+        if (await tryMount(item, deadline)) progressed = true
+      }
+      if (!progressed) break
     }
-    if (!progressed) break
-  }
-
-  // ── 段 3 · 扫描 ──────────────────────────────────────────────
-  // 还没起来的必须说清楚它在等什么, 而不是无限挂起
-  const failures: ShellHandle['failures'] = []
-  for (const item of list) {
-    const state = item.state
-    if (state.phase === 'active') continue
-    const reason =
-      state.phase === 'pending'
+    for (const item of items) {
+      if (item.state.phase === 'active' || item.state.phase === 'failed') continue
+      const state = item.state
+      const reason = state.phase === 'pending'
         ? `等待能力面: ${state.missing?.join(', ') ?? '未知'}`
         : (state.error ?? `未激活 (${state.phase})`)
-    failures.push({ id: item.row.id, reason })
-    if (state.phase !== 'failed') emit(item, 'failed', { error: reason })
+      emit(item, 'failed', { error: reason })
+    }
   }
 
-  const mounted = list.filter((item) => item.state.phase === 'active' && item.mark !== undefined)
-  const phase: ShellPhase =
-    list.length > 0 && mounted.length === 0 ? 'failed' : 'settled'
+  await sweep(list, bootDeadline)
+
+  function failuresOf(items: readonly Item[]): { id: string; reason: string }[] {
+    return items.flatMap((item) => {
+      const state = item.state
+      if (state.phase === 'active') return []
+      const reason = state.phase === 'pending'
+        ? `等待能力面: ${state.missing?.join(', ') ?? '未知'}`
+        : (state.error ?? `未激活 (${state.phase})`)
+      return [{ id: item.row.id, reason }]
+    })
+  }
+
+  async function unmount(ids: readonly string[]): Promise<void> {
+    for (const id of ids) {
+      const item = list.find((entry) => entry.row.id === id)
+      if (!item || item.mark === undefined) continue
+      await ctx.rollback(item.mark)
+      item.mark = undefined
+      item.loaded = undefined
+      mounted.delete(item)
+      emit(item, 'disposed')
+    }
+  }
 
   return {
-    phase,
-    failures,
-    entries: list.map((item) => item.state),
-    async dispose() {
-      // 逆序回滚到各自装载前的 checkpoint; rollback 本身一路 pop 到 mark,
-      // 所以最后一个作出的最先收。
-      for (const item of [...mounted].reverse()) {
-        if (item.mark === undefined) continue
-        await ctx.rollback(item.mark)
-        item.state = { ...item.state, phase: 'disposed' }
+    get phase() {
+      return list.length > 0 && mounted.size === 0 ? 'failed' : 'settled'
+    },
+    get failures() {
+      return failuresOf(list)
+    },
+    get entries() {
+      return list.map((item) => item.state)
+    },
+    async mount(incoming) {
+      const accepted = incoming.filter((row) => row.platforms.includes(platform))
+      for (const row of accepted) {
+        const index = list.findIndex((item) => item.row.id === row.id)
+        if (index >= 0) {
+          await unmount([row.id])
+          list.splice(index, 1)
+        }
+        list.push({ row, state: { id: row.id, phase: 'idle' } })
       }
-      mounted.length = 0
+      const targets = accepted.flatMap((row) => {
+        const item = list.find((entry) => entry.row.id === row.id)
+        return item ? [item] : []
+      })
+      await sweep(targets, Date.now() + timeout)
+      return {
+        mounted: targets.filter((item) => item.state.phase === 'active').map((item) => item.row.id),
+        failures: failuresOf(targets),
+      }
+    },
+    unmount,
+    async dispose() {
+      await unmount([...mounted].map((item) => item.row.id))
     },
   }
+
 }
 
 /** 平台探测。真实的三端判定在 platform 包里 (docs/09 §4); 这里先给个能跑的值。 */

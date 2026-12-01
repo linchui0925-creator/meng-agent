@@ -29,7 +29,7 @@
     "client": {
       "platforms": ["web", "desktop", "mobile"],
       "immediately": false,
-      "slots": ["settings.section"]
+      "slots": ["{{slot}}"]
     }
   }
 }

@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 interface PackageJson {
   name?: string
@@ -141,19 +142,39 @@ export function discoverProfilePlugins(profileDir: string, warn: (message: strin
   return { dir, plugins, warnings }
 }
 
+export function workspacePeerRoot(peer: string): string | undefined {
+  const parts = peer.split('/')
+  const shortName = peer.startsWith('@') ? parts[1] : parts[0]
+  if (!shortName) return undefined
+  const root = fileURLToPath(new URL(`../../../packages/${shortName}`, import.meta.url))
+  const packageFile = join(root, 'package.json')
+  if (!existsSync(packageFile)) return undefined
+  try {
+    const pkg = JSON.parse(readFileSync(packageFile, 'utf8')) as PackageJson
+    return pkg.name === peer ? root : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function ensurePeerLinks(profileDir: string, pkg: PackageJson): void {
   const peers = pkg.peerDependencies ?? {}
   const optional = pkg.peerDependenciesMeta ?? {}
   for (const peer of Object.keys(peers)) {
     const target = join(profileDir, 'node_modules', ...peer.split('/'))
     if (pathExists(target)) continue
-    let hostRoot: string
+    let hostRoot: string | undefined
+    let resolveError: unknown
     try {
       const entry = createRequire(import.meta.url).resolve(peer)
       hostRoot = packageRootOf(entry, peer)
     } catch (error) {
+      resolveError = error
+      hostRoot = workspacePeerRoot(peer)
+    }
+    if (!hostRoot) {
       if (optional[peer]?.optional === true) continue
-      throw new Error(`找不到 ${peer}: ${errorText(error)}`)
+      throw new Error(`找不到 ${peer}: ${errorText(resolveError)}`)
     }
     mkdirSync(dirname(target), { recursive: true })
     symlinkSync(hostRoot, target, process.platform === 'win32' ? 'junction' : 'dir')

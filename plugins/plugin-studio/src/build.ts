@@ -14,21 +14,29 @@ const require = createRequire(import.meta.url)
 export async function buildPlugin(directory: string): Promise<BuildResult> {
   const dir = resolve(directory)
   assertValid(dir, false)
-  const linked = linkCoreIfMissing(dir)
+  const linked = ['@meng/core', '@meng/ui'].flatMap((id) => linkHostDependencyIfMissing(dir, id))
   try {
     await exec(process.execPath, [require.resolve('typescript/lib/tsc.js'), '-p', join(dir, 'tsconfig.json')], {
       cwd: dir,
       env: { ...process.env, CI: '1' },
       maxBuffer: 4 * 1024 * 1024,
     })
+  } catch (error) {
+    throw commandFailure('TypeScript 构建失败', error)
   } finally {
-    linked?.()
+    for (const off of linked.reverse()) off()
   }
 
   const pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8')) as {
     meng?: { client?: unknown }
   }
-  if (pkg.meng?.client) await buildClient(dir)
+  if (pkg.meng?.client) {
+    try {
+      await buildClient(dir)
+    } catch (error) {
+      throw commandFailure('前端构建失败', error)
+    }
+  }
   assertValid(dir, true)
   return { output: dir, backend: true, client: Boolean(pkg.meng?.client) }
 }
@@ -85,30 +93,39 @@ function resolveBuildDependency(id: string): string {
   }
 }
 
-function linkCoreIfMissing(dir: string): (() => void) | undefined {
+function linkHostDependencyIfMissing(dir: string, id: string): Array<() => void> {
   const targetRequire = createRequire(join(dir, 'package.json'))
   try {
-    targetRequire.resolve('@meng/core')
-    return undefined
+    targetRequire.resolve(id)
+    return []
   } catch {}
-  let core = require.resolve('@meng/core')
-  while (!existsSync(join(core, 'package.json'))) {
-    const parent = dirname(core)
-    if (parent === core) throw new Error('找不到宿主 @meng/core')
-    core = parent
+  let entry = resolveBuildDependency(id)
+  while (!existsSync(join(entry, 'package.json'))) {
+    const parent = dirname(entry)
+    if (parent === entry) throw new Error(`找不到宿主 ${id}`)
+    entry = parent
   }
-  const scope = join(dir, 'node_modules/@meng')
-  const dest = join(scope, 'core')
-  mkdirSync(scope, { recursive: true })
-  symlinkSync(core, dest, 'dir')
-  return () => {
+  const dest = join(dir, 'node_modules', ...id.split('/'))
+  mkdirSync(dirname(dest), { recursive: true })
+  symlinkSync(entry, dest, 'dir')
+  return [() => {
     unlinkSync(dest)
-    try { rmdirSync(scope) } catch {}
+    try { rmdirSync(dirname(dest)) } catch {}
     try { rmdirSync(join(dir, 'node_modules')) } catch {}
-  }
+  }]
 }
 
 function assertValid(dir: string, built: boolean): void {
   const report = validatePlugin(dir, { built })
   if (!report.ok) throw new Error(report.errors.join('\n'))
+}
+
+
+function commandFailure(prefix: string, error: unknown): Error {
+  const row = error && typeof error === 'object' ? error as { message?: unknown; stdout?: unknown; stderr?: unknown } : {}
+  const message = typeof row.message === 'string' ? row.message : String(error)
+  const stdout = Buffer.isBuffer(row.stdout) ? row.stdout.toString('utf8') : typeof row.stdout === 'string' ? row.stdout : ''
+  const stderr = Buffer.isBuffer(row.stderr) ? row.stderr.toString('utf8') : typeof row.stderr === 'string' ? row.stderr : ''
+  const detail = [stderr, stdout].map((item) => item.trim()).filter(Boolean).join('\n')
+  return new Error(`${prefix}: ${message}${detail ? `\n${detail.slice(-8000)}` : ''}`)
 }

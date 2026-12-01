@@ -26,6 +26,8 @@ plugin-id/
 - `files` 包含 `dist`；前端包还包含 `client`。
 - `engines.node: ">=22"`。
 - `peerDependencies["@meng/core"]`，核心契约由宿主提供。
+- 功能型前端使用 `@meng/ui` 的共享页面壳时，同时声明 `peerDependencies["@meng/ui"]`；
+  构建和隔离验证会把它链接到宿主提供的同一实例。
 - `meng.plugin.apiVersion: 1`、`id`、`patch: "./meng.patch.yml"`。
 - 前端包声明 `meng.client.platforms`、`immediately`、`slots`。
 - 适配器包声明 `meng.adapter`、`meng.compatibility`、`meng.permissions`；可选
@@ -134,6 +136,26 @@ profile 的 `package.json`：
 - 样式使用 `<style data-plugin="插件 id">`，卸载时移除。
 - slot、事件、样式和其他副作用都必须可卸载。
 - 后端 `meng.client.slots` 只声明使用位置，不等于实际注册。
+
+### 功能型侧栏插件
+
+`kind: "frontend"` 且 `slot: "sidebar.utility"` 时，工坊生成通用功能页脚手架：
+
+- `client-entry.tsx` 固定调用 `mountSidebarFeature(...)`。
+- `feature.tsx` 用一行 `defineSidebarFeature({ title, icon, view })` 声明业务页面。
+- 自动占用 `sidebar.utility` 和 `plugin.view`。
+- UI 路由自动分配为 `/plugins/<plugin-id>`。
+- 页面壳统一负责返回、标题、滚动、焦点和卸载；业务只改 `feature.tsx` / `feature.css`。
+
+### 自由 UI 插件
+
+宠物、悬浮球、环境动效、画布或整窗实验界面不使用功能页壳。它们只能使用宿主已经声明的 slot：
+
+- `root`：框架预置根插槽，完整替换根渲染树。
+- `sidebar.utility` 等 root-scoped slot：可以挂一个锚点组件，再由插件用 portal 渲染屏幕级视觉。
+- `composer` / `conversation.message` / 其他已有 slot：只替换对应结构。
+
+自由 UI 插件拥有完整视觉控制权，但必须自行清理 DOM、事件、定时器、全局样式和 Canvas/WebGL 资源。
 
 ## 外部功能适配
 
