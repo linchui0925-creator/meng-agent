@@ -4,6 +4,7 @@ description: 梦项目的定向测试、类型检查和浏览器验收流程
 allowed-tools:
   - skill
   - read
+  - read_many
   - grep
   - glob
   - bash

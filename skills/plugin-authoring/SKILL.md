@@ -1,13 +1,17 @@
 ---
 name: plugin-authoring
-description: 用梦的插件工坊创建、修改、构建、验证和安装前端或全栈插件
+description: Create, modify, build, verify, and install Dream plugins.
 allowed-tools:
   - skill
   - read
+  - read_many
   - grep
   - glob
+  - edit
+  - write
   - todo_write
   - ask_user_question
+  - studio_spec
   - studio_create
   - studio_adapt
   - studio_validate
@@ -15,29 +19,43 @@ allowed-tools:
   - studio_pack
   - studio_verify
   - studio_install
+  - studio_finish
+  - studio_install_package
+  - studio_profile_list
 ---
-# 插件开发
+# Plugin Authoring
 
-## 什么时候用
-- 新增可独立开关、可分发、可替换的功能。
-- 修改现有插件，而不是改宿主核心业务。
-- 只有通用 slot、能力面或宿主契约缺失时，才修改核心壳。
+## Use when
+- The feature can be added as an independently switchable plugin.
+- The task modifies an existing plugin.
+- A host core change is required only because a general slot, capability, or event contract is missing.
 
-## 最短路径
-1. 先读 `plugins/plugin-studio/PLUGIN_SPEC.md` 和一个同类插件模板，不要扫描整个仓库。
-2. 原生插件用 `studio_create` 创建骨架；适配外部项目用 `studio_adapt`。
-3. 前端优先复用已声明 slot：`sidebar.utility`、`topbar.actions`、`composer.actions`、`composer.tools`、`home.actions`、`conversation.plan`、`right.panel`、`settings.section`。
-4. 只改插件目录。样式放 `<style data-plugin="插件id">`，所有副作用返回 disposer。
-5. 实现后依次运行 `studio_validate`、`studio_build`、`studio_pack`、`studio_verify`、`studio_install`。
-6. 安装或 profile 变更后明确告诉用户需要重启梦。
-7. 真实页面验收至少检查：入口出现、核心交互可用、刷新后状态正确、卸载无残留。
+## Do not use
+- The task is a small change to an existing plugin and no new plugin boundary is needed.
+- The task is purely explanatory.
+- The user explicitly asked for a host core change.
 
-## 包约定
-- `@meng/core` 等 workspace 依赖必须写 `workspace:*`，不要写 `0.0.0`。
-- 前端 bundle 只调用 `__MENG_LOADER__.load`，React 等共享包必须 external。
-- 不把测试、截图、临时文件打进分发 tgz。
+## Workflow
+1. Use `todo_write` only when a visible plan helps. For small plugin edits, proceed directly.
+2. Read `plugins/plugin-studio/PLUGIN_SPEC.md` when it adds useful context, plus a similar plugin if needed; use `read_many` when several independent files are needed in one step. When the self-extension prompt already provides `auto_plugin_id` and inlined scaffold files, those files are the working contract.
+3. Use `studio_create` for a native plugin or `studio_adapt` for an external project.
+4. Reuse only slots declared by the host: `root`, `conversation.message`, `conversation.tool`, `composer`, `sidebar.footer`, `sidebar.nav`, `sidebar.utility`, `plugin.view`, `sidebar.header`, `sidebar.item.actions`, `home.actions`, `right.panel`, `conversation.actions`, `topbar.actions`, `composer.actions`, `composer.tools`, `statusbar.item`, `settings.view`, `settings.section`.
+5. Modify only the plugin directory. You may read examples under `plugins/` to learn the slot contract, but do not scan host business source. When the self-extension scaffold is inlined, treat it as the complete contract and start editing immediately. Put styles in `<style data-plugin="plugin-id">`; return a disposer for every side effect.
+   - Functional plugin with a left-sidebar entry: keep the generated `client-entry.tsx` fixed, edit only `src/feature.tsx` and `src/feature.css`. The one-line `defineSidebarFeature({...})` registers `sidebar.utility` and its `plugin.view` route automatically.
+   - Free UI plugin (pet, floating widget, ambient canvas): do not use the feature page shell. Register an already-declared host slot and own the rendering; for screen-level visuals, portal from a root-scoped declared slot instead of inventing a new slot.
+   - Use `@meng/ui` atoms and `--meng-*` tokens. Do not rewrite host routes, package.json, tsconfig, or vite config for a functional plugin.
+6. Run `studio_finish` once to perform source validation, build, package verification, install, and frontend hot injection. Use the individual `studio_*` tools only when `studio_finish` reports a failing stage that needs diagnosis.
+7. Frontend plugins apply through hot injection. Backend or profile changes require a Dream restart.
+8. Treat a successful `studio_install` result as installation evidence. It contains `status=installed`, plugin id, version, enabled state, runtime mode, profile path, and client URL. Check again only when a concrete uncertainty remains.
+9. Update Todo if one is in use, then give the user the final verification steps.
+10. Verify the entry, core interaction, refresh behavior, and uninstall cleanup when a real verification path is available.
 
-## 禁止
-- 不要为了一个业务功能直接改 `apps/web/src`。
-- 不要新增 slot 只为一个插件服务。
-- 不要只写源码就宣称完成；没有构建、安装和页面验证不算交付。
+## Package rules
+- Use `workspace:*` for workspace dependencies.
+- Frontend bundles load through `__MENG_LOADER__`; React and shared packages stay external.
+- Do not ship tests, screenshots, logs, or temporary files in the package.
+
+## Do not
+- Do not edit `apps/web/src` for a business feature.
+- Do not add a slot used by only one plugin.
+- If build, install, or page verification was not run, say which evidence is still missing.

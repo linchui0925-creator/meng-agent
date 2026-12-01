@@ -90,6 +90,29 @@ pnpm --dir apps/desktop dev
 pnpm --dir apps/desktop build
 ```
 
+平台专用构建：
+
+```bash
+pnpm --dir apps/desktop build:mac
+pnpm --dir apps/desktop build:win
+```
+
+Windows 会生成 NSIS 安装包和更新用 ZIP。应用支持 macOS / Windows 退出后热替换；本地热更新只允许回环地址，并需要显式开启：
+
+```bash
+# macOS
+pnpm desktop:local-update -- --archive <更新包.zip> --version 0.2.4 --platform mac
+MENG_ALLOW_LOCAL_UPDATE=1 MENG_UPDATE_MANIFEST='http://127.0.0.1:4730/latest-mac.json' '/Applications/梦.app/Contents/MacOS/梦'
+
+# Windows PowerShell
+pnpm desktop:local-update -- --archive <更新包.zip> --version 0.2.4 --platform win --arch x64
+$env:MENG_ALLOW_LOCAL_UPDATE='1'
+$env:MENG_UPDATE_MANIFEST='http://127.0.0.1:4730/latest-win.json'
+& 'C:/Path/To/梦.exe'
+```
+
+正式更新清单分别使用 `desktop/latest-mac.json` 和 `desktop/latest-win.json`。正式清单必须使用现有更新公钥对应的签名；本地回环更新才允许无签名清单。
+
 ### 移动端
 
 构建 Web 产物并同步到原生工程：
@@ -145,11 +168,17 @@ node --experimental-strip-types apps/server/src/main.ts chat "你好"
 
 模型 API Key 通过设置页或环境变量配置。仓库不会提交 `.env`、密钥或本机凭据。
 
-## 项目规则文件
+## 提示词文档
 
-梦会自动读取当前工作区的 `AGENTS.md`，并把它作为项目规则注入会话上下文。仓库不会自动生成这个文件，也不会替你填写项目约束；需要在项目根目录**手动创建** `AGENTS.md`。
+设置页 ->「提示词文档」可以编辑三份文档：
 
-如果没有该文件，梦会正常启动，只是不会注入项目级规则。
+| 文档 | 作用 | 默认状态 |
+|---|---|---|
+| `system.md` | 梦的默认身份和工作方式 | 始终注入 |
+| `user.md` | 用户身份和长期偏好 | 默认关闭，可开关 |
+| `agent.md` | 当前项目规范 | 默认关闭，可开关 |
+
+`system.md` 和 `user.md` 保存在本机数据目录的 `prompts/` 下。项目文档优先读取当前工作区的 `agent.md`；没有时兼容读取 `AGENTS.md`。关闭开关只会停止注入，不会删除文档内容。
 
 ## 插件开发
 

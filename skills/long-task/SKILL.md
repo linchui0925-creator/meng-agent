@@ -1,9 +1,10 @@
 ---
 name: long-task
-description: 多步骤长任务的 Plan、Todo、Goal 和进展纠偏规则
+description: Plan, track, and verify multi-step tasks and long-running work.
 allowed-tools:
   - skill
   - read
+  - read_many
   - grep
   - glob
   - edit
@@ -16,26 +17,40 @@ allowed-tools:
   - create_goal
   - update_goal
   - subagent
+  - subagent_status
+  - subagent_wait
   - ralph
   - ask_user_question
 ---
-# 长任务
+# Long Task
 
-## 选择工具
-- 用户要先看方案：进入 Plan，调研后调用 `exit_plan_mode`，批准前不改文件。
-- 方案已批准、需要 3 个以上可验证步骤：调用 `todo_write` 建立清单。
-- 任务需要跨多轮持续完成：创建 Goal；普通单轮任务不要创建。
-- 用户明确要求 Ralph 时才使用 `ralph`。
+## Use when
+- The task has 3 or more distinct steps.
+- The task is non-trivial or needs multiple operations.
+- The user provides multiple tasks or asks for a task list.
+- Work continues across turns or needs a Goal.
 
-## 执行纪律
-1. 开始一步前标记 `in_progress`，验证通过后立即标记 `completed`。
-2. 每轮先看当前 Todo 和 Goal，不重新规划已完成项。
-3. 连续多次只读、重复读取或没有状态变化时，停止扩大调研。
-4. 缺信息时先查工作区；查不到再用 `ask_user_question`。
-5. 完成前必须有实际测试或页面证据。遇到同一阻塞连续三轮才标记 blocked。
+## Do not use
+- The task is single-step, trivial, or can be completed in under 3 steps.
+- The request is purely conversational or informational.
 
-## 结束条件
-- 所有 Todo 完成。
-- 相关测试/构建通过。
-- 页面功能已从用户视角验收。
-- 汇报改动、验证、限制和未完成项。
+## Workflow
+1. Read the relevant skill first when one matches.
+2. Explore with `read`, `grep`, and `glob`. Stay inside the relevant paths.
+3. If a plan is requested, use Plan mode and explore before submitting.
+4. If a written plan helps, `todo_write` can record `plan.objective`, `plan.scope`, `plan.acceptance`, and optional per-step acceptance.
+5. Prefer one Todo `in_progress`; use multiple only when the work is genuinely parallel.
+6. When a step is complete, record `evidence` if it is available. Test/build output, a record id, or user-visible proof all count.
+7. When the task spans turns, create or update a Goal if it helps preserve direction.
+8. For independent side work, start a subagent and keep the main task moving. Poll with `subagent_status`; use `subagent_wait` when joining. A long-running child is not a failure.
+
+## Asking the user
+- Never ask for facts you can find by reading the workspace.
+- Ask only about user-owned requirements, preferences, tradeoffs, permissions, or material ambiguity.
+- Batch related questions in one `ask_user_question` call.
+- Do not use `exit_plan_mode` to ask ordinary clarifying questions.
+
+## Verification
+- Run the relevant test, typecheck, build, or user-visible check.
+- If evidence is missing, say what remains unverified.
+- Report changed files, checks run, and any remaining limitation.

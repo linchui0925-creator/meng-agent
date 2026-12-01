@@ -4,6 +4,7 @@ description: 何时拆分独立子任务，以及 subagent 与 Ralph 的正确�
 allowed-tools:
   - skill
   - read
+  - read_many
   - grep
   - glob
   - subagent
