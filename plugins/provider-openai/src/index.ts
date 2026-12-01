@@ -50,6 +50,7 @@ import {
   type ModelDiscoveryRequest,
   type ModelInfo,
   type ProviderInfo,
+  type ReasoningEffort,
   type StreamChunk,
   type StreamRequest,
 } from '@meng/llm'
@@ -118,6 +119,7 @@ export function protocolInfo(id: string): ProtocolInfo | undefined {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const INPUT_MODALITIES = ['text', 'image'] as const
+const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
 /**
  * 一条模型。**对应 dsh 的 `models` 条目**: 名字、上下文窗口、最大输出、模态。
@@ -137,6 +139,10 @@ const ModelSchema = z.object({
   input: z.array(z.enum(INPUT_MODALITIES)).optional(),
   /** 是否支持推理档。留空 = 未知 */
   reasoning: z.boolean().optional(),
+  /** 厂商明确支持的推理档；留空 = 端点/目录没申报，不猜全集。 */
+  reasoningEfforts: z.array(z.enum(REASONING_EFFORTS)).optional(),
+  /** 模型默认推理档。只在模型明确申报时使用。 */
+  defaultReasoningEffort: z.enum(REASONING_EFFORTS).optional(),
   /**
    * 这个模型走哪种协议。留空 = 跟路由的 `protocol`。
    *
@@ -346,7 +352,12 @@ export function apply(ctx: Ctx): Disposer {
    * 全在那里（智谱的 thinkingFormat、某些网关不支持 store/developer role）。
    * 只抄 id 和容量的话，这些模型会以"能连上但行为不对"的方式坏掉。
    */
-  const mergeModels = (route: string): CatalogModel[] => {
+  type MergedCatalogModel = CatalogModel & {
+    reasoningEfforts?: ReasoningEffort[]
+    defaultReasoningEffort?: ReasoningEffort
+  }
+
+  const mergeModels = (route: string): MergedCatalogModel[] => {
     const profile = profileOf(route)
     if (!profile) return []
 
@@ -379,8 +390,23 @@ export function apply(ctx: Ctx): Disposer {
       // 三层: 声明条目 > 目录条目 > 覆盖。覆盖排在目录后是为了让
       // "给目录里的模型改一个字段"不用把整条重抄一遍
       const source = (entry ?? base) as
-        | { name?: string; contextWindow?: number; maxTokens?: number; input?: readonly string[]; reasoning?: boolean; api?: string; description?: string }
+        | {
+            name?: string
+            contextWindow?: number
+            maxTokens?: number
+            input?: readonly string[]
+            reasoning?: boolean
+            reasoningEfforts?: ReasoningEffort[]
+            defaultReasoningEffort?: ReasoningEffort
+            api?: string
+            description?: string
+          }
         | undefined
+      const vendor = vendorModelFacts(profile.baseURL, id)
+      const reasoningEfforts = override?.reasoningEfforts ?? entry?.reasoningEfforts
+        ?? fresh?.reasoningEfforts ?? source?.reasoningEfforts ?? vendor.reasoningEfforts
+      const defaultReasoningEffort = override?.defaultReasoningEffort ?? entry?.defaultReasoningEffort
+        ?? fresh?.defaultReasoningEffort ?? source?.defaultReasoningEffort ?? vendor.defaultReasoningEffort
       const compat = (base as { compat?: unknown } | undefined)?.compat
       const thinkingLevelMap = (base as { thinkingLevelMap?: unknown } | undefined)?.thinkingLevelMap
       return {
@@ -390,16 +416,22 @@ export function apply(ctx: Ctx): Disposer {
         api: entry?.api ?? source?.api ?? profile.protocol,
         provider: route,
         baseUrl: profile.baseURL || (base as { baseUrl?: string } | undefined)?.baseUrl || '',
-        reasoning: override?.reasoning ?? source?.reasoning ?? false,
-        input: (override?.input ?? source?.input ?? profile.defaultInput) as ('text' | 'image')[],
+        reasoning: override?.reasoning ?? entry?.reasoning ?? fresh?.reasoning
+          ?? (reasoningEfforts === undefined
+            ? source?.reasoning ?? false
+            : reasoningEfforts.length > 0),
+        input: (override?.input ?? entry?.input ?? fresh?.input ?? source?.input
+          ?? vendor.input ?? profile.defaultInput) as ('text' | 'image')[],
         cost:
           (base as { cost?: CatalogModel['cost'] } | undefined)?.cost ??
           ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as CatalogModel['cost']),
         contextWindow: fresh?.contextWindow ?? override?.contextWindow ?? source?.contextWindow ?? profile.defaultContextWindow,
         maxTokens: fresh?.maxTokens ?? override?.maxTokens ?? source?.maxTokens ?? profile.defaultMaxTokens,
+        ...(reasoningEfforts === undefined ? {} : { reasoningEfforts }),
+        ...(defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort }),
         ...(compat === undefined ? {} : { compat }),
         ...(thinkingLevelMap === undefined ? {} : { thinkingLevelMap }),
-      } as CatalogModel
+      } as MergedCatalogModel
     })
   }
 
@@ -410,13 +442,15 @@ export function apply(ctx: Ctx): Disposer {
    * 不需要 cost 和 compat。**两套合并逻辑必然会漂**，所以只有一份，
    * 这里只做形状转换。
    */
-  const projectModel = (m: CatalogModel): ModelInfo => ({
+  const projectModel = (m: MergedCatalogModel): ModelInfo => ({
     id: m.id,
     name: m.name,
     contextWindow: m.contextWindow,
     maxTokens: m.maxTokens,
     input: m.input as ModelInfo['input'],
     reasoning: m.reasoning,
+    ...(m.reasoningEfforts === undefined ? {} : { reasoningEfforts: m.reasoningEfforts }),
+    ...(m.defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort: m.defaultReasoningEffort }),
     api: String(m.api),
   })
 
@@ -629,12 +663,12 @@ export function apply(ctx: Ctx): Disposer {
        * 只能补资料；供应商下线或上线的 ID 都以账号实际拿到的清单为准。
        */
       if ((request.source === 'catalog' || (!profile && request.source !== 'endpoint')) && directoryModels.length > 0) {
-        return directoryModels.map((m) => ({
+        return withVendorFacts(baseURL, directoryModels.map((m) => ({
           id: m.id,
           ...(m.name ? { name: m.name } : {}),
           ...(m.contextWindow === undefined ? {} : { contextWindow: m.contextWindow }),
           ...(m.maxTokens === undefined ? {} : { maxTokens: m.maxTokens }),
-        }))
+        })))
       }
 
       if (!baseURL) {
@@ -702,7 +736,7 @@ export function apply(ctx: Ctx): Disposer {
         if (got.next === undefined) break
         url = got.next
       }
-    const result = withCapacity(found, directoryModels)
+    const result = withVendorFacts(baseURL, withCapacity(found, directoryModels))
     if (profile && request.provider && request.baseURL === undefined
       && request.protocol === undefined && request.apiKeyEnv === undefined) {
       liveModels.set(request.provider, result)
@@ -1005,6 +1039,48 @@ async function getJson(
       LLM_CODE.DISCOVERY_FAILED,
     )
   }
+}
+
+/**
+ * 少数厂商的 `/models` 只报 id，不报能力。只补**有公开文档证据**的型号，
+ * 且端点或用户配置已经给出字段时绝不覆盖。
+ *
+ * MiniMax M3.1 Flash 文档明确：支持图像输入，effort = low / medium / high /
+ * xhigh / max，缺省 max。这不是通用全集，不能扩散到未知型号。
+ */
+function vendorModelFacts(baseURL: string, id: string): Partial<DiscoveredModel> {
+  let host = ''
+  try {
+    host = new URL(baseURL).hostname.toLowerCase()
+  } catch {
+    return {}
+  }
+  const isMiniMax = host === 'api.minimaxi.com' || host.endsWith('.minimaxi.com')
+    || host === 'api.minimax.io' || host.endsWith('.minimax.io')
+  if (!isMiniMax || id.trim().toLowerCase() !== 'minimax-m3.1-flash') return {}
+  return {
+    input: ['text', 'image'],
+    reasoning: true,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultReasoningEffort: 'max',
+  }
+}
+
+function withVendorFacts(baseURL: string, found: DiscoveredModel[]): DiscoveredModel[] {
+  return found.map((model) => {
+    const facts = vendorModelFacts(baseURL, model.id)
+    return {
+      ...facts,
+      ...model,
+      ...(model.input === undefined && facts.input !== undefined ? { input: facts.input } : {}),
+      ...(model.reasoningEfforts === undefined && facts.reasoningEfforts !== undefined
+        ? { reasoningEfforts: facts.reasoningEfforts }
+        : {}),
+      ...(model.defaultReasoningEffort === undefined && facts.defaultReasoningEffort !== undefined
+        ? { defaultReasoningEffort: facts.defaultReasoningEffort }
+        : {}),
+    }
+  })
 }
 
 /**

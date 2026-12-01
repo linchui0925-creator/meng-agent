@@ -23,7 +23,7 @@
  * `x-goog-api-key` / `api-key`。混用一个函数只会写出"能跑但不对"的代码。
  */
 
-import { LLM_CODE, LlmError, type DiscoveredModel } from '@meng/llm'
+import { LLM_CODE, LlmError, type DiscoveredModel, type ReasoningEffort } from '@meng/llm'
 
 export interface ListingRequest {
   /**
@@ -103,6 +103,43 @@ function capacity(...candidates: unknown[]): number | undefined {
   return undefined
 }
 
+const REASONING_EFFORTS = new Set<ReasoningEffort>([
+  'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
+])
+const MODALITIES = new Set(['text', 'image'] as const)
+
+/** 厂商把档位写在支持的字段里；不认识的级别丢弃，不把 off 混进可调用档位。 */
+function reasoningEffortsOf(...candidates: unknown[]): ReasoningEffort[] | undefined {
+  for (const value of candidates) {
+    if (!Array.isArray(value)) continue
+    const efforts = [...new Set(value.filter((item): item is ReasoningEffort =>
+      typeof item === 'string' && REASONING_EFFORTS.has(item as ReasoningEffort),
+    ))]
+    if (efforts.length > 0) return efforts
+  }
+  return undefined
+}
+
+function reasoningEffortOf(...candidates: unknown[]): ReasoningEffort | undefined {
+  for (const value of candidates) {
+    if (typeof value === 'string' && REASONING_EFFORTS.has(value as ReasoningEffort)) {
+      return value as ReasoningEffort
+    }
+  }
+  return undefined
+}
+
+function modalitiesOf(...candidates: unknown[]): Array<'text' | 'image'> | undefined {
+  for (const value of candidates) {
+    if (!Array.isArray(value)) continue
+    const modalities = [...new Set(value.filter((item): item is 'text' | 'image' =>
+      typeof item === 'string' && MODALITIES.has(item as 'text' | 'image'),
+    ))]
+    if (modalities.length > 0) return modalities
+  }
+  return undefined
+}
+
 function notJson(url: string): LlmError {
   return new LlmError(`${url} 返回的不是 JSON —— 这个地址可能不对`, LLM_CODE.DISCOVERY_FAILED)
 }
@@ -152,12 +189,37 @@ function readOpenAIEntry(raw: unknown): DiscoveredModel[] {
   const name = label(entry?.['name'], entry?.['display_name'])
   const contextWindow = capacity(entry?.['context_window'], entry?.['context_length'])
   const maxTokens = capacity(entry?.['max_output_tokens'], entry?.['max_tokens'])
+  const input = modalitiesOf(entry?.['input_modalities'], entry?.['input'])
+  const output = modalitiesOf(entry?.['output_modalities'], entry?.['output'])
+  const effort = entry?.['effort']
+  const effortObject = effort !== null && typeof effort === 'object'
+    ? effort as Record<string, unknown>
+    : undefined
+  const reasoningEfforts = reasoningEffortsOf(
+    effortObject?.['supported_levels'],
+    entry?.['reasoning_efforts'],
+    entry?.['supported_reasoning_efforts'],
+  )
+  const defaultReasoningEffort = reasoningEffortOf(
+    effortObject?.['default_level'],
+    entry?.['default_reasoning_effort'],
+  )
+  const reasoning = typeof entry?.['reasoning'] === 'boolean'
+    ? entry['reasoning']
+    : reasoningEfforts === undefined
+      ? undefined
+      : reasoningEfforts.length > 0
   return [
     {
       id,
       ...(name === undefined ? {} : { name }),
       ...(contextWindow === undefined ? {} : { contextWindow }),
       ...(maxTokens === undefined ? {} : { maxTokens }),
+      ...(input === undefined ? {} : { input }),
+      ...(output === undefined ? {} : { output }),
+      ...(reasoning === undefined ? {} : { reasoning }),
+      ...(reasoningEfforts === undefined ? {} : { reasoningEfforts }),
+      ...(defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort }),
     },
   ]
 }
