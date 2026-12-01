@@ -277,7 +277,7 @@ export function TaskCenter({
                       <div className={styles.itemTop}>
                         <div>
                           <h2>{schedule.title}</h2>
-                          <p>{recurrenceLabel(schedule)} · {schedule.workspace ? schedule.workspace.split('/').at(-1) : '默认工作区'} · {schedule.model ?? '未指定模型'}</p>
+                          <p>{recurrenceLabel(schedule)} · {schedule.workspace ? schedule.workspace.split(/[\\/]/).at(-1) : '默认工作区'} · {schedule.model ?? '未指定模型'}</p>
                         </div>
                         <span className={styles.status} data-status={schedule.lastStatus ?? 'scheduled'}>{status}</span>
                       </div>

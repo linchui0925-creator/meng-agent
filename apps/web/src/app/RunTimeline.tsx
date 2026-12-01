@@ -190,7 +190,7 @@ function FileChanges({ files, onOpenFile }: { files: ModifiedFile[]; onOpenFile:
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
             <path d="M6 3h8l4 4v14H6zM14 3v5h4M9 13h6M9 17h5" />
           </svg>
-          <span>{file.path.split('/').pop() ?? file.path}</span>
+          <span>{file.path.split(/[\\/]/).pop() ?? file.path}</span>
           <small>{file.tool === 'write' ? '写入' : '编辑'}</small>
         </button>
       ))}

@@ -19,7 +19,7 @@
 
 import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve, sep } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { sandboxRoot } from '@meng/config'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
@@ -112,7 +112,8 @@ export function createSpill(
     // 既能接 rel (`.meng/spill/xxx.txt`) 也能接裸文件名
     const name = clean.startsWith(relDir + '/') ? clean.slice(relDir.length + 1) : basename(clean)
     const target = resolve(dir, name)
-    if (target !== dir && !target.startsWith(dir + sep)) {
+    const inside = relative(resolve(dir), target)
+    if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
       throw new SpillError('SPILL_OUT_OF_DIR', `只允许读本目录内的溢出文件: ${ref}`)
     }
     return target

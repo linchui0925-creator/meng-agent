@@ -20,7 +20,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { readdir, readFile, stat } from 'node:fs/promises'
-import { join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { sandboxRoot } from '@meng/config'
 import type { PromptService } from '@meng/prompt'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
@@ -76,10 +76,15 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
    * 围栏。`outside` 来自本次调用的授权凭据 —— 用户在工作区外点过"允许"之后,
    * 这里不能再拦 (否则界面说允许了、搜索还是报越界)。
    */
+  function inside(root: string, target: string): boolean {
+    const rel = relative(resolve(root), resolve(target))
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  }
+
   function fence(input: unknown, root: string, outside: boolean): string {
     const raw = String(input ?? '.')
     const abs = resolve(root, raw || '.')
-    if (!outside && abs !== root && !abs.startsWith(root + sep)) {
+    if (!outside && !inside(root, abs)) {
       throw new Error(`路径越界: ${raw} 不在工作区内`)
     }
     return abs
@@ -90,8 +95,7 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
    * 目录** —— 在 `/etc` 里搜到的东西报成 `hosts` 才有意义, 报成
    * `../../../etc/hosts` 既难读又容易被模型再拼一次。
    */
-  const baseOf = (root: string, start: string): string =>
-    start === root || start.startsWith(root + sep) ? root : start
+  const baseOf = (root: string, start: string): string => inside(root, start) ? root : start
 
   /** 收集 root 下的全部文件 (相对路径, posix 分隔符)。带熔断: 大仓库不许拖垮一轮 */
   function walk(startDir: string, base: string): string[] {

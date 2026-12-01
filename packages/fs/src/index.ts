@@ -18,7 +18,7 @@
  */
 
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { dirname, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { sandboxMode, sandboxRoot } from '@meng/config'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 
@@ -119,8 +119,10 @@ export interface Config {
 
 /** 纯函数版围栏。invariant 用它自检, 不走工具管线 */
 export function isWithin(root: string, target: string): boolean {
-  const abs = resolve(root, target)
-  return abs === root || abs.startsWith(root + sep)
+  const base = resolve(root)
+  const abs = resolve(base, target)
+  const rel = relative(base, abs)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 export function apply(ctx: Ctx, config: Config = {}): Disposer {

@@ -14,3 +14,12 @@ allowBuilds:
   electron-winstaller: true
   esbuild: true
   protobufjs: true
+
+# Windows 包在 macOS 上交叉构建时，需要把目标平台的原生前端构建组件一起缓存。
+supportedArchitectures:
+  os:
+    - current
+    - win32
+  cpu:
+    - current
+    - x64

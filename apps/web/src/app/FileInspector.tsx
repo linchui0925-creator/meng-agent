@@ -2,7 +2,7 @@ import type { ModifiedFile } from './conversation.ts'
 import styles from './FileInspector.module.css'
 
 export function FileInspector({ file, onClose }: { file: ModifiedFile; onClose: () => void }) {
-  const name = file.path.split('/').pop() ?? file.path
+  const name = file.path.split(/[\\/]/).pop() ?? file.path
   const content = file.content ?? ''
   return (
     <aside className={styles.inspector} aria-label="文件详情">

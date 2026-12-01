@@ -23,7 +23,7 @@
 
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 
@@ -55,6 +55,10 @@ export interface WorkspaceStore {
  * 支持 `~` 前缀: 用户会这么打, 而 `resolve('~/x')` 会得到一个名为 `~` 的目录 ——
  * 那种失败极难看出来（目录真的被创建了, 只是位置离谱）。
  */
+export function isAbsoluteWorkspacePath(value: string): boolean {
+  return isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
+}
+
 export function normalizePath(input: string): string {
   const raw = input.trim()
   if (!raw) throw new Error('路径不能为空')
@@ -179,7 +183,7 @@ export const invariant = defineInvariant('@meng/workspaces', [
       // 相对路径会让"同一个目录"在两次启动之间变成两个 id (cwd 可能不同),
       // 用户会看到同一个项目出现两次 —— 而这件事没法从 id 反推
       for (const w of store.list()) {
-        if (!w.path.startsWith('/')) throw new Error(`工作区路径不是绝对路径: ${w.path}`)
+        if (!isAbsoluteWorkspacePath(w.path)) throw new Error(`工作区路径不是绝对路径: ${w.path}`)
         if (w.name === '') throw new Error(`工作区没有名字: ${w.path}`)
       }
     },

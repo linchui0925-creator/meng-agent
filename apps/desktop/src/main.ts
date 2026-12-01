@@ -58,7 +58,7 @@ function defaultWorkspace(): string | undefined {
   const cwd = process.cwd()
   if (looksLikeDreamWorkspace(cwd)) return resolve(cwd)
 
-  const documents = join(app.getPath('home'), 'Documents', '梦')
+  const documents = join(app.getPath('documents'), '梦')
   return looksLikeDreamWorkspace(documents) ? documents : undefined
 }
 

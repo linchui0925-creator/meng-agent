@@ -6,7 +6,7 @@
  */
 
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, Notification, safeStorage } from 'electron'
 
 import type { PlatformFaces } from './index.ts'
@@ -23,7 +23,7 @@ function rootOf(): string {
 function insideRoot(root: string, path: string): string {
   const target = resolve(root, path)
   const rel = relative(root, target)
-  if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`路径越界: ${path}`)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error(`路径越界: ${path}`)
   return target
 }
 

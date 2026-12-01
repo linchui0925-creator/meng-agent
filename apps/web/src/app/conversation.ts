@@ -731,8 +731,8 @@ const TITLE_ARG_KEYS = [
 /** 标题里的路径只留末两段: 用户认的是文件名, 不是目录学 */
 function shortenTitleObject(raw: string): string {
   let s = raw.trim()
-  if (s.includes('/')) {
-    const parts = s.split('/').filter((p) => p !== '')
+  if (/[\\/]/.test(s)) {
+    const parts = s.split(/[\\/]/).filter((p) => p !== '')
     if (parts.length > 2) s = `…/${parts.slice(-2).join('/')}`
   }
   // 一条命令超过这个长度, 标题就变成了第二行正文。截断是诚实: 后面还有
