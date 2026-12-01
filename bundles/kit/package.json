@@ -25,6 +25,8 @@
     "@meng/plugin-policy-fs": "workspace:*",
     "@meng/plugin-policy-spill": "workspace:*",
     "@meng/plugin-policy-timeout": "workspace:*",
+    "@meng/plugin-prompt-docs": "workspace:*",
+    "@meng/plugin-self-extension": "workspace:*",
     "@meng/plugin-skill-local": "workspace:*",
     "@meng/plugin-subagent-local": "workspace:*",
     "@meng/plugin-task-router": "workspace:*",

@@ -1,0 +1,30 @@
+{
+  "name": "@meng/plugin-self-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "强制梦通过插件工坊改造自身，并区分前端热注入与后端重启生效",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "files": ["src", "meng.patch.yml"],
+  "scripts": {
+    "test": "node --experimental-strip-types test/self-extension.ts"
+  },
+  "dependencies": {
+    "@meng/core": "workspace:*",
+    "@meng/loop": "workspace:*",
+    "@meng/prompt": "workspace:*",
+    "@meng/session": "workspace:*",
+    "@meng/tools": "workspace:*"
+  },
+  "meng": {
+    "plugin": {
+      "apiVersion": 1,
+      "id": "self-extension",
+      "patch": "./meng.patch.yml"
+    }
+  }
+}

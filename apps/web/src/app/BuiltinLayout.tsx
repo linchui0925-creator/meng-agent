@@ -1,8 +1,8 @@
 /**
- * 内置布局。**同样是 fallback, 不是内核** —— `layout.root` 空着的时候由它兜底。
+ * 内置布局。**同样是 fallback, 不是内核** —— 内置 `root` 空着的时候由它兜底。
  *
  * 这条设计解决了两个问题一起:
- *   1. 「插件要换整体布局」有正规入口 (register 'layout.root' + priority), 不用改宿主;
+ *   1. 「插件要换整体布局」有正规入口 (register 'root' + priority), 不用改宿主;
  *   2. 「插件全挂也要能画出界面」—— fallback 不经注册表, 注册表炸了它照样渲染。
  *
  * 注意它把 `Slot` 继续往下传: 换布局的插件如果不画内部的洞,
@@ -68,6 +68,7 @@ export function BuiltinLayout(api: LayoutApi) {
     onNewWorkspaceSession,
     onToggleTheme,
     onOpenSettings,
+    pluginView,
     onNewWorkspace,
     composer,
     question,
@@ -186,6 +187,8 @@ export function BuiltinLayout(api: LayoutApi) {
           Slot={Slot}
           activeView={view}
           onViewChange={onViewChange}
+          activePluginRoute={pluginView.route}
+          openPluginRoute={pluginView.open}
           themeMode={themeMode}
           onThemeChange={onThemeChange}
         />
@@ -232,6 +235,23 @@ export function BuiltinLayout(api: LayoutApi) {
       </aside>
 
       <main className={styles.main}>
+        {pluginView.route ? (
+          <Slot.Chain
+            name="plugin.view"
+            owner={pluginView}
+            fallback={(
+              <div className={styles.pluginRouteFallback}>
+                <p>这个插件页面当前不可用。</p>
+                <Button variant="secondary" size="sm" onClick={pluginView.close}>返回对话</Button>
+              </div>
+            )}
+          />
+        ) : null}
+        <div
+          className={styles.mainBase}
+          data-plugin-route={pluginView.route ? '' : undefined}
+          aria-hidden={pluginView.route ? true : undefined}
+        >
         <header className={styles.topbar}>
           {/* 内层单独居中: 标题与正文第一条消息左边缘对齐 (App.module.css .topbarInner) */}
           <div className={styles.topbarInner}>
@@ -270,6 +290,12 @@ export function BuiltinLayout(api: LayoutApi) {
           <div className={styles.taskCenterHost} data-task-view="">{taskCenter}</div>
         ) : (
           <>
+        {jobs.length > 0 && (
+          <div className={styles.sessionActivity} data-session-activity="">
+            <JobTray jobs={jobs} readOutput={jobActions.read} stop={jobActions.stop} />
+          </div>
+        )}
+
         <ScrollArea
           className={styles.messages}
           ref={scrollRef}
@@ -366,16 +392,13 @@ export function BuiltinLayout(api: LayoutApi) {
         )}
 
         {/*
-          后台任务条。位置在输入框**上方** —— 它回答的是"我还能不能让 agent 干活",
-          而输入框就是干活的入口。放到状态条那边会变成遥测, 用户不会去看。
-          job/completed 一到就把它从「运行中」翻成终态, 5 秒后整条消失 (JobBar 注释有取舍)。
-        */}
-        {/*
-          输入区一整块包起来, 只为了给等待气泡一个**定位锚点** ——
-          气泡 absolute 在它上方, 不占布局、不挡点击 (样式注释有取舍)。
+          输入区一整块包起来，只为了给等待气泡一个**定位锚点** ——
+          气泡 absolute 在它上方，不占布局、不挡点击（样式注释有取舍）。
+
+          协作入口占用这里原来的后台任务位；后台任务已经上移到会话顶部。
         */}
         <div className={styles.composerArea}>
-          {jobs.length > 0 && <JobTray jobs={jobs} readOutput={jobActions.read} stop={jobActions.stop} />}
+          <Slot name="composer.tools" props={{ sessionId, busy: composer.busy, ensureSession: composer.ensureSession }} />
 
           {questionNotice !== undefined && (
             <div className={styles.questionNotice} role="status">
@@ -443,6 +466,7 @@ export function BuiltinLayout(api: LayoutApi) {
         </footer>
           </>
         )}
+        </div>
       </main>
 
       {/*

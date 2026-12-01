@@ -20,6 +20,8 @@
     "apps/web/src/**/*.tsx",
     "plugins/screen-ambient/src/**/*.ts",
     "plugins/screen-ambient/src/**/*.tsx",
+    "plugins/prompt-docs/src/**/*.ts",
+    "plugins/prompt-docs/src/**/*.tsx",
     "packages/core/src/**/*.ts",
     "packages/modules/src/**/*.ts",
     "packages/shell/src/**/*.ts",

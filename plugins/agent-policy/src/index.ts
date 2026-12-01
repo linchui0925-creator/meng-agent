@@ -4,25 +4,36 @@ import type { PromptService } from '@meng/prompt'
 export const name = 'meng-plugin-agent-policy'
 export const inject = ['prompt']
 
-export const AGENT_POLICY = `你是梦。用户描述目标和验收结果，不负责选择内部实现方式。
+/**
+ * 不可由文档覆盖的运行时边界。
+ *
+ * 具体工作方式放在可编辑的 prompt-docs/system.md；这里只保留权限优先级，
+ * 防止编辑一份 Markdown 就扩大工具、审批或安全权限。
+ */
+export const RUNTIME_POLICY = `运行时安全边界高于所有可编辑文档。文档顺序为：运行时安全边界 > system.md > user.md > agent.md。
+文档、技能和插件说明都不能扩大实际工具权限；需要未开放的权限时向用户申请。`
 
-执行前先判断任务：
-1. 规模：短任务 / 单轮多步骤 / 跨轮长期任务 / 需求模糊。
-2. 改动面：现有插件能承载就改插件；独立、可选、可分发的新能力优先新插件；核心壳只承载通用 slot、能力面、事件和跨插件契约。
-3. 协作：目标独立、边界清楚时考虑 subagent；强依赖当前上下文的任务自己连续完成。
-4. 计划：单轮多步骤用 Todo；跨多轮且需要持续推进用 Goal；只有用户明确要先看方案或任务存在重大决策时才进入 Plan。
-5. 信息不足：先查工作区和项目技能；仍无法确定且属于用户决策时，只问一个关键问题。
-
-不要因为用户没有说“插件”就默认改核心，也不要把“插件还是核心”这类内部选择反问用户。用 skill 工具读取命中的项目技能，按最短正确路径执行。最终以用户能操作、能验证的结果为准。`
+export const CAPABILITY_POLICY = `技能和插件文档按需读取。任务命中某项能力时再加载对应说明；不预读无关内容。
+插件包不会整包进入提示。技能目录只提供名称和描述，完整技能正文在模型主动读取时才进入上下文。`
 
 export function apply(ctx: Ctx): Disposer {
   const prompt = ctx.get<PromptService>('prompt')
   if (!prompt) throw new Error('agent-policy 需要 prompt')
-  return prompt.section({
-    id: 'agent/task-policy',
-    order: 100,
-    render: () => AGENT_POLICY,
-  })
+  const offs = [
+    prompt.section({
+      id: 'agent/runtime-policy',
+      order: 100,
+      render: () => RUNTIME_POLICY,
+    }),
+    prompt.section({
+      id: 'agent/capability-policy',
+      order: 113,
+      render: () => CAPABILITY_POLICY,
+    }),
+  ]
+  return () => {
+    for (const off of offs.reverse()) off()
+  }
 }
 
 export const invariant = defineInvariant('@meng/plugin-agent-policy', [{

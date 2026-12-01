@@ -1,0 +1,3 @@
+- insert:
+    - id: prompt-docs
+      name: '@meng/plugin-prompt-docs'

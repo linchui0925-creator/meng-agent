@@ -15,13 +15,21 @@
     - id: agent-policy
       name: '@meng/plugin-agent-policy'
 
-    # 交付模式分流：简答不挂工具，小改限制工具预算，多步要求 Todo，长期开放 Goal/子代理。
-    # 可单独关闭；关闭后 loop-basic 恢复原来的全量工具行为。
+    # 三份可编辑提示文档。system.md 始终注入；user.md / agent.md 由设置开关控制。
+    # 这里只注入明确文档，不把插件包正文或整份脚手架塞进上下文。
+    - id: prompt-docs
+      name: '@meng/plugin-prompt-docs'
+      config:
+        dir: !!js process.env.MENG_DATA_DIR || '.meng'
+        maxBytes: 65536
+
+    # 交付模式只作为界面和指标的轻量提示，不限制模型工具或强制 Todo。
     - id: task-router
       name: '@meng/plugin-task-router'
-      config:
-        smallEditMaxTools: 8
-        requireTodoForMulti: true
+
+    # 改造梦自身时优先走插件工坊；宿主核心写入仍由运行时审批。
+    - id: self-extension
+      name: '@meng/plugin-self-extension'
 
     # 当前轮只注入任务读写/搜索/验证状态，不注入工具正文。
     - id: evidence-workbench
@@ -29,7 +37,7 @@
       config:
         maxMarkers: 24
 
-    # 正常结束前的运行时完成门：Plan、Todo 和验证证据缺一不可。
+    # 缺少验证证据时只注入软提醒；不阻断工具、不重试模型。
     - id: completion-gate
       name: '@meng/plugin-completion-gate'
 
@@ -247,10 +255,3 @@
         platforms: [web, desktop]
         immediately: false
         slots: ['sidebar.utility', 'topbar.actions']
-
-    # 输入框底部统一协作下拉：Plan / Todo / Goal / 子智能体共用一格。
-    - id: collab-ui
-      client:
-        platforms: [web, desktop]
-        immediately: false
-        slots: ['composer.tools']

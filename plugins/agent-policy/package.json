@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Agent 总任务策略：复杂度判断、插件/核心决策、计划与委派",
+  "description": "Agent 基础行为规范：自主选择路径、按需规划、插件优先和结果验证",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",

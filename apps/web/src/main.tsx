@@ -76,8 +76,6 @@ applyPresentation(bootPrefs)
  * 「谁的代码来占座」, 不是「谁来造座」。
  */
 const SLOT_DEFS: Array<[string, SlotDef]> = [
-  // 整体布局: 空着 = 内置布局 (fallback), 有插件占用 = 整块换掉
-  ['layout.root', { kind: 'single', scope: 'root' }],
   // 消息卡 / 工具卡: single。只换呈现，不换消息数据；空位由内建行 / 内置卡兜底
   ['conversation.message', { kind: 'single', scope: 'session' }],
   ['conversation.tool', { kind: 'single', scope: 'session' }],
@@ -87,6 +85,8 @@ const SLOT_DEFS: Array<[string, SlotDef]> = [
   ['sidebar.footer', { kind: 'list', scope: 'root' }],
   ['sidebar.nav', { kind: 'list', scope: 'root' }],
   ['sidebar.utility', { kind: 'list', scope: 'root' }],
+  // 功能型插件的标准页面路由出口；插件通过 @meng/ui 的一行 helper 自动注册。
+  ['plugin.view', { kind: 'chain', scope: 'root' }],
   // 新会话空屏、输入建议下方。插件可放一张轻量入口卡，不抢输入框。
   ['home.actions', { kind: 'list', scope: 'session-maybe' }],
   // 右侧第三栏。与内置插件状态面板并列，插件可贡献自己的紧凑面板。
@@ -112,7 +112,7 @@ const SLOT_DEFS: Array<[string, SlotDef]> = [
   // 输入框工具条: 附件 / 模型选择 / 引用文件。没有它, 插件想加一个按钮
   // 就只能整块替换 composer —— 那是用大炮打蚊子, 还会丢草稿
   ['composer.actions', { kind: 'list', scope: 'session-maybe' }],
-  // 输入框底部环境栏里的协作入口；Plan / Todo / Goal / 子智能体共用这一格下拉。
+  // 输入框上沿的协作入口；Plan / Todo / Goal / 子智能体共用这一格下拉。
   ['composer.tools', { kind: 'list', scope: 'session-maybe' }],
   // 状态条: token 用量 / 模型名 / 索引进度。用 root, 无会话时也该能显示
   ['statusbar.item', { kind: 'list', scope: 'root' }],
@@ -123,7 +123,7 @@ const SLOT_DEFS: Array<[string, SlotDef]> = [
    * 这是用户拍板的 B 方案: 返回时滚动位置原样。
    * 样张: docs/prototypes/settings-v3.html; 规范: docs/13-frontend-plugin-spec.md。
    *
-   * 为什么 view 不进 layout.root: layout.root 是 single, 被顶掉 = 内置布局卸载,
+   * 为什么 view 不进 root: root 是 single, 被顶掉 = 内置布局卸载,
    * 会话流跟着死 —— 违背 B。settings.view 是叠在布局之上的整窗层,
    * select 拿宿主的 view 状态: 用户打开设置 → 上台盖住; 关闭 → 让位。
    * 用 chain 不用 single: 「整窗视图」将来不止设置一个 (引导页、锁屏…),
@@ -153,6 +153,14 @@ const PLUGIN_ROWS: PluginRow[] = [
     inject: ['slots'],
     immediately: false,
     // 随发行版打包 → 保守启动时保留
+    origin: 'builtin',
+  },
+  {
+    id: 'prompt-docs',
+    url: '/plugins/prompt-docs/client.js',
+    platforms: ['web', 'desktop'],
+    inject: ['slots'],
+    immediately: false,
     origin: 'builtin',
   },
   {
@@ -525,10 +533,57 @@ async function bootstrap(report: (entries: EntryState[]) => void): Promise<Boote
     console.warn('[meng] 启动未完全激活:', handle.failures)
   }
 
+  const offPluginRuntime = transport.subscribe((event) => {
+    if (event.type === 'plugin/runtime-add') {
+      const row = pluginRowOf(event.payload)
+      if (!row) return
+      modules.invalidate(row.id)
+      void handle.mount([row]).then((result) => {
+        if (result.failures.length > 0) console.warn('[meng] 前端插件热接入失败:', result.failures)
+      })
+      return
+    }
+    if (event.type === 'plugin/runtime-remove') {
+      const id = pluginIdOfRuntimeEvent(event.payload)
+      if (!id) return
+      void handle.unmount([id]).then(() => modules.invalidate(id))
+    }
+  })
+  const disposeShell = handle.dispose.bind(handle)
+  handle.dispose = async () => {
+    offPluginRuntime()
+    await disposeShell()
+  }
+
   // dev 出口: 浏览器验收脚本用它做 invalidate / 重新装载 / 断网
   Object.assign(window, { __meng: { modules, slots, ctx, transport, handle } })
 
   return { handle, transport, slots, fixture, modules, platform }
+}
+
+function pluginRowOf(payload: unknown): PluginRow | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const raw = (payload as { plugin?: unknown }).plugin
+  if (!raw || typeof raw !== 'object') return undefined
+  const row = raw as Record<string, unknown>
+  if (typeof row.id !== 'string' || !row.id) return undefined
+  if (!Array.isArray(row.platforms)) return undefined
+  const platforms = row.platforms.filter((item): item is 'web' | 'desktop' | 'mobile' => item === 'web' || item === 'desktop' || item === 'mobile')
+  if (platforms.length === 0) return undefined
+  return {
+    id: row.id,
+    ...(typeof row.url === 'string' && row.url ? { url: row.url } : {}),
+    platforms,
+    inject: Array.isArray(row.inject) ? row.inject.filter((item): item is string => typeof item === 'string') : [],
+    immediately: row.immediately === true,
+    origin: row.origin === 'builtin' ? 'builtin' : 'external',
+  }
+}
+
+function pluginIdOfRuntimeEvent(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== 'object') return undefined
+  const id = (payload as { id?: unknown }).id
+  return typeof id === 'string' && id ? id : undefined
 }
 
 function WebApp() {

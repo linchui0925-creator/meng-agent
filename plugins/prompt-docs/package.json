@@ -1,0 +1,69 @@
+{
+  "name": "@meng/plugin-prompt-docs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "可编辑的 system.md / user.md / agent.md 提示文档与设置面板",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "client",
+    "meng.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "test": "node --experimental-strip-types test/prompt-docs.ts"
+  },
+  "dependencies": {
+    "@meng/config": "workspace:*",
+    "@meng/core": "workspace:*",
+    "@meng/prompt": "workspace:*",
+    "@meng/session": "workspace:*",
+    "@meng/web": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@meng/modules": "workspace:*",
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "react": "^19.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.0"
+  },
+  "meng": {
+    "plugin": {
+      "apiVersion": 1,
+      "id": "prompt-docs",
+      "patch": "./meng.patch.yml"
+    },
+    "client": {
+      "platforms": [
+        "web",
+        "desktop"
+      ],
+      "immediately": false,
+      "slots": [
+        "settings.section"
+      ]
+    },
+    "compatibility": {
+      "host": ">=0.1.0 <1.0.0",
+      "platforms": [
+        "web",
+        "desktop"
+      ]
+    },
+    "permissions": {
+      "network": [],
+      "fs": [],
+      "exec": false
+    }
+  }
+}

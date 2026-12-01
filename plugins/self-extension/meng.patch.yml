@@ -1,0 +1,3 @@
+- insert:
+    - id: self-extension
+      name: '@meng/plugin-self-extension'
