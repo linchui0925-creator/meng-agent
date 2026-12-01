@@ -11,7 +11,7 @@
   },
   "files": ["src", "README.md"],
   "scripts": {
-    "test": "node --experimental-strip-types test/skill.ts"
+    "test": "node --experimental-strip-types test/skill.ts && node --experimental-strip-types test/read-activation.ts"
   },
   "dependencies": {
     "@meng/config": "workspace:*",

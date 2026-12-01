@@ -5,7 +5,7 @@ import { sandboxMode } from '@meng/config'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import type { PromptService } from '@meng/prompt'
 import type { SessionService } from '@meng/session'
-import type { PreDecision, ToolCall, ToolDef, ToolService } from '@meng/tools'
+import type { ToolService } from '@meng/tools'
 
 export const name = 'meng-plugin-skill-local'
 export const inject = ['session', 'tools', 'prompt']
@@ -125,70 +125,31 @@ export function apply(ctx: Ctx): Disposer {
   const prompt = ctx.get<PromptService>('prompt')
   if (!session || !tools || !prompt) throw new Error('skill-local 需要 session / tools / prompt')
   const offs: Disposer[] = []
-  const activeSkills = new Map<string, ActiveSkill>()
-
-  const activeFor = (sessionId: string | undefined): ActiveSkill | undefined => {
-    if (!sessionId) return undefined
-    const known = activeSkills.get(sessionId)
-    if (known) return known
-    const events = session.read(sessionId)
-    for (let i = events.length - 1; i >= 0; i--) {
-      const event = events[i]
-      if (event?.type !== 'tool/called') continue
+  // 同一会话可以同时激活多个技能。权限必须取所有技能的并集；只认最后一个
+  // 会让“并行读取 plugin-authoring + testing + long-task”互相覆盖权限，制造假越权。
+  const activeFor = (sessionId: string | undefined): ActiveSkill[] => {
+    if (!sessionId) return []
+    const workspace = session.workspaceOf(sessionId)
+    const found = new Map<string, ActiveSkill>()
+    for (const event of session.read(sessionId)) {
+      if (event.type !== 'tool/called') continue
       const data = event.data as { tool?: unknown; args?: unknown }
-      if (data.tool !== 'skill' || !data.args || typeof data.args !== 'object') continue
+      if (!data.args || typeof data.args !== 'object') continue
       const args = data.args as Record<string, unknown>
-      if (args.action !== 'read' || typeof args.name !== 'string') continue
-      const skill = readSkill(session.workspaceOf(sessionId), args.name)
+      let name: string | undefined
+      if (data.tool === 'skill' && args.action === 'read' && typeof args.name === 'string') name = args.name
+      if (data.tool === 'read' && typeof args.file_path === 'string') name = skillNameFromPath(args.file_path)
+      if (!name) continue
+      const skill = readSkill(workspace, name)
       if (!skill) continue
-      const active: ActiveSkill = {
+      found.set(skill.name, {
         name: skill.name,
         ...(skill.allowedTools === undefined ? {} : { allowedTools: skill.allowedTools }),
         activatedAt: event.at,
-      }
-      activeSkills.set(sessionId, active)
-      return active
+      })
     }
-    return undefined
+    return [...found.values()]
   }
-
-  offs.push(ctx.on('session/event', (event: { sessionId?: unknown; type?: unknown; data?: unknown }) => {
-    if (event.type !== 'tool/completed' || typeof event.sessionId !== 'string') return
-    const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : {}
-    if (data.ok === false || typeof data.callId !== 'string') return
-    const called = [...session.read(event.sessionId)].reverse().find((item) => {
-      if (item.type !== 'tool/called') return false
-      return (item.data as { callId?: unknown }).callId === data.callId
-    })
-    if (!called) return
-    const callData = called.data as { tool?: unknown; args?: unknown }
-    if (callData.tool !== 'read' || !callData.args || typeof callData.args !== 'object') return
-    const file = (callData.args as { file_path?: unknown }).file_path
-    if (typeof file !== 'string') return
-    const name = skillNameFromPath(file)
-    if (!name) return
-    const skill = readSkill(session.workspaceOf(event.sessionId), name)
-    if (!skill) return
-    activeSkills.set(event.sessionId, {
-      name: skill.name,
-      ...(skill.allowedTools === undefined ? {} : { allowedTools: skill.allowedTools }),
-      activatedAt: Date.now(),
-    })
-  }))
-
-  offs.push(ctx.on('tools/pre-execute', (call: ToolCall, def: ToolDef, next: () => Promise<PreDecision>): Promise<PreDecision> | PreDecision => {
-    if (!call.sessionId) return next()
-    const mode = session.permissionOf(call.sessionId) ?? sandboxMode(ctx)
-    if (mode === 'full') return next()
-    if (def.name === 'skill' || def.name === 'ask_user_question') return next()
-    const active = activeFor(call.sessionId)
-    if (!active || active.allowedTools === undefined) return next()
-    if (active.allowedTools.includes(def.name)) return next()
-    return {
-      allow: 'ask' as const,
-      reason: `技能 ${active.name} 的 allowed-tools 只允许 ${active.allowedTools.length ? active.allowedTools.join(', ') : '无工具'}；调用 ${def.name} 需要你授权一次。`,
-    }
-  }, { priority: 95 }))
 
   offs.push(tools.register({
     name: 'skill',
@@ -225,13 +186,6 @@ export function apply(ctx: Ctx): Disposer {
         }
         const skill = readSkill(workspace, skillName)
         if (!skill) return { ok: false, text: '', error: `技能不存在: ${skillName}` }
-        if (call?.sessionId) {
-          activeSkills.set(call.sessionId, {
-            name: skill.name,
-            ...(skill.allowedTools === undefined ? {} : { allowedTools: skill.allowedTools }),
-            activatedAt: Date.now(),
-          })
-        }
         const text = skill.body.length > 32_000 ? `${skill.body.slice(0, 32_000)}\n… 技能正文已截断` : skill.body
         return { ok: true, text: `# ${skill.name}\n\n${text}`, value: skill }
       }
@@ -259,16 +213,18 @@ export function apply(ctx: Ctx): Disposer {
     id: 'skills/active',
     order: 127,
     render: (_ctx, input) => {
-      const skill = input?.sessionId ? activeFor(input.sessionId) : undefined
-      if (!skill) return ''
+      const skills = input?.sessionId ? activeFor(input.sessionId) : []
+      if (skills.length === 0) return ''
       const mode = input?.sessionId ? (session.permissionOf(input.sessionId) ?? sandboxMode(ctx)) : sandboxMode(ctx)
-      if (mode === 'full') return `<active-skill>${skill.name}\nfull permission：allowed-tools 不限制工具。</active-skill>`
+      if (mode === 'full') return `<active-skills>${skills.map((skill) => skill.name).join(', ')}\nfull permission：allowed-tools 不限制工具。</active-skills>`
+      const unrestricted = skills.some((skill) => skill.allowedTools === undefined)
+      const allowed = uniqueTools(skills.flatMap((skill) => skill.allowedTools ?? []))
       return [
-        '<active-skill>',
-        `skill: ${skill.name}`,
-        `allowed-tools: ${skill.allowedTools === undefined ? 'not declared' : skill.allowedTools.join(', ') || 'none'}`,
-        '超出 allowed-tools 的工具会先向用户申请一次性授权。',
-        '</active-skill>',
+        '<active-skills>',
+        ...skills.map((skill) => `- ${skill.name}: ${skill.allowedTools === undefined ? 'allowed-tools not declared' : skill.allowedTools.join(', ') || 'none'}`),
+        `effective-allowed-tools: ${unrestricted ? 'unrestricted (at least one skill does not declare a list)' : allowed.join(', ') || 'none'}`,
+        'allowed-tools 是技能建议使用的工具集合；实际权限以运行时和用户审批为准。',
+        '</active-skills>',
       ].join('\n')
     },
   }))
