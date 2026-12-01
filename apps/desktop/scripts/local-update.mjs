@@ -72,6 +72,7 @@ function parseArgs(args) {
   const out = {}
   for (let i = 0; i < args.length; i++) {
     const key = args[i]
+    if (key === '--') continue
     if (!key.startsWith('--')) continue
     const value = args[++i]
     if (!value || value.startsWith('--')) fail(`参数 ${key} 缺值`)
