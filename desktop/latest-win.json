@@ -1,17 +1,17 @@
 {
-  "version": "0.1.0",
-  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-0.1.0-win-x64.zip",
+  "version": "0.1.1",
+  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.1/meng-0.1.1-win-x64.zip",
   "mirrors": [
-    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-0.1.0-win-x64.zip",
-    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-0.1.0-win-x64.zip"
+    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.1/meng-0.1.1-win-x64.zip",
+    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.1/meng-0.1.1-win-x64.zip"
   ],
-  "sha256": "8561b7440f0133f4cd514530755d01528a651834b0a5fc8e267d36622c2317f2",
-  "size": 173327104,
-  "publishedAt": 1796111926978,
+  "sha256": "0428e3a1c346a1f80660dfd9a25217ce62d28a9d9fcd72fa25dafa808612df09",
+  "size": 173571665,
+  "publishedAt": 1796373107094,
   "platform": "win32",
   "arch": [
     "x64"
   ],
-  "notes": "梦桌面端首个公开 0.1.0 版本：修复 Windows 启动、路径、插件工坊构建打包安装、跨平台原生模块和文件路由问题。",
-  "signature": "lpM2zBflyjJOUzpYusOH0UMQile0P5l0Aa1ySgdB6plm7L/LIo01n097akdCAbCZy63Z24oY1xnTyJvA5LnTAg=="
+  "notes": "梦桌面端 0.1.1 Windows 版：同步最新运行时、工作区、插件体验和界面改进。",
+  "signature": "oqXb7VkqJpXuJDac6INtukgMaUjxszDffy1UmuXoDhT5lydbuzwIamX5GAJz7drBN3EnLLHP+VJ7qsVC3RQlBQ=="
 }

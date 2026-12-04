@@ -1,17 +1,17 @@
 {
-  "version": "0.1.0",
-  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-desktop-0.1.0-arm64-mac.zip",
+  "version": "0.1.1",
+  "download": "https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.1/meng-desktop-0.1.1-arm64-mac.zip",
   "mirrors": [
-    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-desktop-0.1.0-arm64-mac.zip",
-    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.0/meng-desktop-0.1.0-arm64-mac.zip"
+    "https://ghfast.top/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.1/meng-desktop-0.1.1-arm64-mac.zip",
+    "https://gh-proxy.com/https://github.com/linchui0925-creator/meng-agent/releases/download/desktop-v0.1.1/meng-desktop-0.1.1-arm64-mac.zip"
   ],
-  "sha256": "02c8b5f606bd3bb9d14b6897a13a1fa90ca0bde284d16502af9567b2d0c45b56",
-  "size": 146290675,
-  "publishedAt": 1796111926978,
+  "sha256": "641cac31225311e1a57da77d30e9a2b5dae58522626f354bc92b66a32866e196",
+  "size": 146451794,
+  "publishedAt": 1796373107094,
   "platform": "darwin",
   "arch": [
     "arm64"
   ],
-  "notes": "梦桌面端首个公开 0.1.0 版本：修复插件工坊、跨平台文件和工作区问题，提供 Apple Silicon 安装包。",
-  "signature": "fGQFhchNo6d3WLA0a9FCGm9kPa6AkRuiunvOLFQzLaqFgvO9qITDqD2a/5encvhzwOxOSAZK7eXPAMBxn5BeCw=="
+  "notes": "梦桌面端 0.1.1：同步最新运行时、工作区、插件体验和界面改进。",
+  "signature": "Xuaq5Dd3rgmUuf1VRwno7wwhaBisTpDW5hurcba9forvjWOdvHpwYCcLY9IsFMUGI6fXwDNQ1enVNnRupHS1DA=="
 }
