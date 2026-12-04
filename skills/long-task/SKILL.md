@@ -4,7 +4,6 @@ description: Plan, track, and verify multi-step tasks and long-running work.
 allowed-tools:
   - skill
   - read
-  - read_many
   - grep
   - glob
   - edit

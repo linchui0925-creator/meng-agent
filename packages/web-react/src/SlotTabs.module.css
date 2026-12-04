@@ -1,0 +1,104 @@
+/* 右侧栏标签页: **线式标签**, 不是药丸。
+ *
+ * 为什么不做成胶囊 (docs/14 §3.2):
+ *   胶囊 (底色 + 描边 + 圆角) 是后台筛选器的签名形状, 而且它是画面上最大的一块色 ——
+ *   视觉重量直接压过对话正文。线式标签只有两个信号: 字色 + 一条底线。
+ *
+ * 四个不许 (docs/14 §1):
+ *   不画外框 · 不用药丸底色 · 不发光 · 不在标签上挂状态点。
+ * 标签栏只回答「我在看哪一块」, 状态属于面板内容。
+ */
+
+.tabs {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-height: 0;
+  /* 不设边框也不加渐变: 右栏本身是实心轨道, 这里再套一层就是后台管理页。 */
+  background: transparent;
+}
+
+.tabList {
+  display: flex;
+  flex: none;
+  align-self: flex-start;
+  gap: var(--meng-specific-space-3);
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 0 var(--meng-specific-space-3);
+  /* 一条发丝线把标签栏与内容分开 —— 这是**分隔**, 不是容器。 */
+  border-bottom: 1px solid var(--meng-alias-border-l1);
+  scrollbar-width: none;
+}
+
+.tabList::-webkit-scrollbar {
+  display: none;
+}
+
+.tab {
+  position: relative;
+  flex: none;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--meng-alias-fg-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--meng-specific-text-sm);
+  font-weight: var(--meng-specific-weight-normal);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition: color var(--meng-specific-dur-fast) var(--meng-specific-ease);
+}
+
+/* 选中态 = 字色变实 + 一条底线。没有底色块, 没有发光。 */
+.tab::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  border-radius: var(--meng-specific-radius-full);
+  background: transparent;
+  transition: background var(--meng-specific-dur-fast) var(--meng-specific-ease);
+}
+
+.tab:hover {
+  color: var(--meng-alias-fg-primary);
+}
+
+.tab[data-active] {
+  color: var(--meng-alias-fg-primary);
+  font-weight: var(--meng-specific-weight-medium);
+}
+
+.tab[data-active]::after {
+  background: var(--meng-alias-accent);
+}
+
+.tab:focus-visible {
+  outline: 2px solid var(--meng-alias-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--meng-specific-radius-sm);
+}
+
+/* 没有 label 的标签退回技术 id —— 用等宽小字, 不让它喧宾夺主。 */
+.tab[data-mono] {
+  font-family: var(--meng-specific-font-mono);
+  font-size: var(--meng-specific-text-xs);
+}
+
+.tabPanel {
+  min-height: 0;
+  padding-top: var(--meng-specific-space-2);
+  color: var(--meng-alias-fg-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab,
+  .tab::after {
+    transition: none;
+  }
+}

@@ -4,7 +4,7 @@
  * 归档只是本机隐藏；只有行内二次确认后才调用宿主的删除操作。
  */
 
-import { useState } from 'react'
+import { useState, type KeyboardEvent } from 'react'
 
 import type { SlotComponent } from './layout.ts'
 import { activityAtOf, groupSessions, previewTasks, type SessionSummary } from './sessions.ts'
@@ -22,6 +22,10 @@ export interface SidebarSessionsProps {
   now: number
   onSelect: (sessionId: string) => void
   archivedIds: string[]
+  /** 当前正在跑的会话；同一时间只有一个前台轮次。 */
+  runningId?: string
+  /** 需要用户处理的会话；在列表里留一颗提醒点。 */
+  attentionIds?: readonly string[]
   onArchive: (sessionId: string, archived: boolean) => void
   onDelete: (sessionId: string) => Promise<void>
   onRename: (sessionId: string, title: string) => Promise<void>
@@ -53,6 +57,8 @@ export function SidebarSessions({
   now,
   onSelect,
   archivedIds,
+  runningId,
+  attentionIds = [],
   onArchive,
   onDelete,
   onRename,
@@ -68,6 +74,7 @@ export function SidebarSessions({
   const archived = new Set(archivedIds)
   const visibleSessions = sessions.filter((session) => !archived.has(session.sessionId))
   const archivedSessions = sessions.filter((session) => archived.has(session.sessionId))
+  const firstSessionId = visibleSessions[0]?.sessionId
   const { tasks, groups } = splitByWorkspace(visibleSessions, workspaces)
   const taskPreview = previewTasks(tasks, activeId)
   const visibleTasks = showAllTasks ? tasks : taskPreview.items
@@ -88,22 +95,42 @@ export function SidebarSessions({
     const active = session.sessionId === activeId
     const confirming = confirmDelete === session.sessionId
     const deleting = deletingId === session.sessionId
+    const attention = attentionIds.includes(session.sessionId)
+    const moveFocus = (event: KeyboardEvent<HTMLDivElement>, delta: number | 'home' | 'end'): void => {
+      const listbox = event.currentTarget.closest('[role="listbox"]')
+      if (listbox === null) return
+      const rows = [...listbox.querySelectorAll<HTMLElement>('[data-session-row]')]
+      const index = rows.indexOf(event.currentTarget)
+      const nextIndex = delta === 'home'
+        ? 0
+        : delta === 'end'
+          ? rows.length - 1
+          : Math.max(0, Math.min(rows.length - 1, index + delta))
+      rows[nextIndex]?.focus()
+      event.preventDefault()
+    }
     return (
       <div
         key={session.sessionId}
         role="option"
         aria-selected={active}
-        tabIndex={0}
+        aria-label={`${session.title}${attention ? '，需要处理' : ''}`}
+        tabIndex={active || session.sessionId === firstSessionId ? 0 : -1}
         data-session-row={session.sessionId}
         data-delete-confirming={confirming ? '' : undefined}
-        className={`${styles.sessionItem} ${active ? styles.sessionItemActive : ''}`}
+        data-needs-attention={attention ? '' : undefined}
+        className={`${styles.sessionItem} ${active ? styles.sessionItemActive : ''} ${attention ? styles.sessionItemAttention : ''}`}
         onClick={() => onSelect(session.sessionId)}
         onDoubleClick={(event) => {
           event.preventDefault()
           setRenaming(session)
         }}
         onKeyDown={(event) => {
-          if (event.key === 'F2') {
+          if (event.key === 'ArrowDown') moveFocus(event, 1)
+          else if (event.key === 'ArrowUp') moveFocus(event, -1)
+          else if (event.key === 'Home') moveFocus(event, 'home')
+          else if (event.key === 'End') moveFocus(event, 'end')
+          else if (event.key === 'F2') {
             event.preventDefault()
             setRenaming(session)
           } else if (event.key === 'Enter' || event.key === ' ') {
@@ -116,7 +143,9 @@ export function SidebarSessions({
           <span className={styles.sessionTitle} title="双击重命名">
             {session.title}
           </span>
-          <span className={styles.sessionMeta}>{formatSessionTime(activityAtOf(session), now)}</span>
+          {session.sessionId === runningId
+            ? <span className={styles.sessionRunning}>运行中</span>
+            : <span className={styles.sessionMeta}>{formatSessionTime(activityAtOf(session), now)}</span>}
         </span>
 
         {session.preview && <span className={styles.sessionPreview}>{session.preview}</span>}
@@ -134,7 +163,7 @@ export function SidebarSessions({
                 data-session-delete-confirm={session.sessionId}
                 aria-label={`确认删除 ${session.title}`}
                 disabled={deleting}
-                onClick={() => void confirmAndDelete(session.sessionId)}
+                onClick={(event) => { event.stopPropagation(); void confirmAndDelete(session.sessionId) }}
               >
                 <CheckIcon />
                 {deleting ? '删除中' : '确认删除'}
@@ -146,7 +175,7 @@ export function SidebarSessions({
                 aria-label="取消删除"
                 title="取消删除"
                 disabled={deleting}
-                onClick={() => setConfirmDelete(undefined)}
+                onClick={(event) => { event.stopPropagation(); setConfirmDelete(undefined) }}
               >
                 <CloseIcon />
               </button>
@@ -160,7 +189,7 @@ export function SidebarSessions({
                 data-session-unarchive={isArchived ? session.sessionId : undefined}
                 aria-label={isArchived ? `恢复 ${session.title}` : `归档 ${session.title}`}
                 title={isArchived ? '恢复到会话列表' : '归档（仅隐藏，不删除）'}
-                onClick={() => onArchive(session.sessionId, !isArchived)}
+                onClick={(event) => { event.stopPropagation(); onArchive(session.sessionId, !isArchived) }}
               >
                 <ArchiveIcon restored={isArchived} />
               </button>
@@ -170,7 +199,7 @@ export function SidebarSessions({
                 data-session-delete={session.sessionId}
                 aria-label={`删除 ${session.title}`}
                 title="删除会话"
-                onClick={() => setConfirmDelete(session.sessionId)}
+                onClick={(event) => { event.stopPropagation(); setConfirmDelete(session.sessionId) }}
               >
                 <TrashIcon />
               </button>

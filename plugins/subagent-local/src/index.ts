@@ -81,27 +81,27 @@ function finalText(session: SessionService, sessionId: string): string {
 function subagentPrompt(role: SubagentRole, objective: string, writeScope: readonly string[]): string {
   const common = [
     '<subagent_task>',
-    `角色：${role}`,
-    `目标：${objective}`,
-    '你是隔离的子智能体，不继承父对话。只完成这个目标，不扩展范围。',
-    '不要调用 subagent / ralph，也不要创建长期 goal。',
+    `Role: ${role}`,
+    `Objective: ${objective}`,
+    'You are an isolated child agent and do not inherit the parent conversation. Complete only this objective and do not expand scope.',
+    'Do not call subagent or ralph, and do not create a long-running goal.',
   ]
   const roleLines = role === 'explorer'
     ? [
-        '只读探索：使用 read / grep / glob / skill 定位事实和文件。',
-        '不要修改文件，不要运行会改状态的命令。',
-        '报告格式：结论、证据路径、未确定项、建议父代理下一步。',
+        'Read-only exploration: use read, grep, glob, and skill to locate facts and files.',
+        'Do not modify files or run state-changing commands.',
+        'Report format: conclusion, evidence paths, unresolved items, and recommended next step for the parent.',
       ]
     : role === 'reviewer'
       ? [
-          '独立审查：检查目标相关的改动、边界、回归风险和验收缺口。',
-          '只读，不修改文件；发现问题必须给出文件/行为证据和严重度。',
-          '报告格式：问题清单、证据、建议修复、尚未运行的验证。',
+          'Independent review: inspect goal-relevant changes, boundaries, regression risk, and acceptance gaps.',
+          'Read-only: do not modify files. Every finding must include file or behavior evidence and severity.',
+          'Report format: findings, evidence, recommended fixes, and checks not yet run.',
         ]
       : [
-          `只允许在 write_scope 内写：${writeScope.join(', ')}。`,
-          '不要修改范围外文件；不要做顺手重构。',
-          '实施后运行与范围相关的验证，并报告改动文件、测试命令和剩余风险。',
+          `Write only within write_scope: ${writeScope.join(', ')}.`,
+          'Do not modify files outside scope and do not perform unrelated refactors.',
+          'After implementation, run scope-relevant verification and report changed files, test commands, and remaining risk.',
         ]
   return [...common, ...roleLines, '</subagent_task>'].join('\n')
 }
@@ -162,6 +162,7 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
       if (active >= maxConcurrent) throw new Error(`子智能体并发已达上限 ${maxConcurrent}`)
       const objective = input.objective.trim()
       if (!objective) throw new Error('子智能体 objective 不能为空')
+      const mainLane = input.mainLane?.trim() || '等待并验收子代理结果'
       if (!input.parentSessionId) throw new Error('子智能体缺少 parentSessionId')
       const id = `sub-${randomUUID().slice(0, 8)}`
       const sessionId = `sess-${id}`
@@ -191,6 +192,7 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
         childSessionId: sessionId,
         title: input.title?.trim() || objective.slice(0, 80),
         objective: objective.slice(0, 1000),
+        mainLane,
         role,
         ...(normalizedScope.length ? { writeScope: normalizedScope } : {}),
         startedAt,
@@ -249,6 +251,7 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
           summary,
           ...(error ? { error } : {}),
           role,
+          mainLane,
           ...(normalizedScope.length ? { writeScope: normalizedScope } : {}),
           startedAt,
           finishedAt,
@@ -267,6 +270,7 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
           status,
           summary: summary.slice(0, 2000),
           role,
+          mainLane,
           ...(normalizedScope.length ? { writeScope: normalizedScope } : {}),
           finishedAt,
           ...(error ? { error } : {}),
@@ -280,6 +284,8 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
         status: state.status,
         settled: run.settled,
         role,
+        objective,
+        mainLane,
         ...(normalizedScope.length ? { writeScope: normalizedScope } : {}),
         startedAt,
         lastActivityAt: state.lastActivityAt,
@@ -300,6 +306,8 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
         settled: false,
         controller,
         role,
+        objective,
+        mainLane,
         writeScope: normalizedScope,
         state,
         snapshot,
@@ -344,6 +352,25 @@ export function apply(ctx: Ctx, config: SubagentConfig = {}): Disposer {
 
   const offService = provideSubagent(ctx, service)
   const offGuard = ctx.on('tools/pre-execute', (call: ToolCall, def: ToolDef, next: () => Promise<PreDecision>): Promise<PreDecision> | PreDecision => {
+    // 父代理不得写入仍在运行的 Worker 已认领范围。否则两边会同时改同一批文件，
+    // 子代理报告和父代理改动都可能互相覆盖。
+    if (call.sessionId && (def.name === 'write' || def.name === 'edit')) {
+      const file = typeof call.args.file_path === 'string'
+        ? call.args.file_path
+        : typeof call.args.path === 'string' ? call.args.path : ''
+      if (file) {
+        for (const child of runs.values()) {
+          if (child.parentSessionId !== call.sessionId || child.settled || child.role !== 'worker') continue
+          const childScope = childScopes.get(child.sessionId)
+          if (childScope && withinScope(childScope.writeScope, file, childScope.workspace)) {
+            return {
+              allow: false,
+              reason: `路径 ${file} 已委派给 ${child.id}。父代理应执行 main_lane「${child.mainLane ?? ''}」或等待/验收结果，不要重复写入。`,
+            }
+          }
+        }
+      }
+    }
     const scope = call.sessionId ? childScopes.get(call.sessionId) : undefined
     if (!scope) return next()
     if (scope.role !== 'worker') {

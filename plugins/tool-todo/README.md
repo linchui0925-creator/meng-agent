@@ -1,5 +1,5 @@
 # Todo
 
-`todo_write` creates or replaces the task list for the current session.
+`todo_write` creates or replaces the execution checklist for the current session.
 
-Todo is an optional organization tool. Use it when a visible checklist helps with multi-step work; simple tasks can proceed without it. Each item needs `content` and `status`. `acceptance`, `evidence`, and the structured `plan` are optional notes.
+Todo is only for multi-step execution. It is not a plan or an evidence store. Each item needs `content` and `status`; the reviewed plan stays in Plan mode, and verification evidence stays in normal tool results.

@@ -20,6 +20,7 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentType,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
 } from 'react'
@@ -29,6 +30,7 @@ import { electChain, type RegisteredSlot, type SlotRegistry, type SlotScope } fr
 import type { Transport } from '@meng/transport'
 
 import styles from './AppRoot.module.css'
+import tabStyles from './SlotTabs.module.css'
 
 /* ────────────────────────── uSES 桥 ────────────────────────── */
 
@@ -92,6 +94,15 @@ export interface SlotProps {
   fallback?: ReactNode
 }
 
+export interface SlotTabsProps {
+  /** list 型 slot 名，每个注册项显示为一个标签页。 */
+  name: string
+  /** 传给当前标签页组件。 */
+  props?: Record<string, unknown>
+  /** 没有任何标签页时显示的内容。 */
+  fallback?: ReactNode
+}
+
 export interface SlotChainProps {
   /** chain 型 slot 名 */
   name: string
@@ -116,6 +127,7 @@ export interface SlotChainProps {
  */
 export type SlotRenderer = ((props: SlotProps) => ReactNode) & {
   Chain: (props: SlotChainProps) => ReactNode
+  Tabs: (props: SlotTabsProps) => ReactNode
 }
 
 export interface SlotRendererOptions {
@@ -307,11 +319,12 @@ export function createSlotRenderer(
     props: Record<string, unknown> | undefined,
     extra?: Record<string, unknown>,
     onCrash?: (pluginId: string) => void,
+    keyOverride?: string,
   ): ReactNode {
     const Impl = entry.component as ComponentType<Record<string, unknown>>
     return (
       <EntryBoundary
-        key={entry.pluginId}
+        key={keyOverride ?? entry.pluginId}
         pluginId={entry.pluginId}
         slotName={slotName}
         onError={options.onEntryError}
@@ -376,10 +389,118 @@ export function createSlotRenderer(
     )
   }
 
+  function Tabs({ name, props, fallback }: SlotTabsProps): ReactNode {
+    const { allowed, entries } = useSlotEntries(name)
+    const [activeKey, setActiveKey] = useState<string | undefined>(undefined)
+
+    /**
+     * 标签的身份**不能只用 pluginId**。
+     *
+     * 一个插件可以往同一个 list 型 slot 注册多个组件 (它自己占多个标签页)。
+     * 那时 pluginId 会重复 —— 拿它当 React key 会撞 key, 拿它当"当前选中"也
+     * 分不清到底选中了哪一个。所以这里给每个标签造一个**稳定的合成 id**:
+     *   pluginId + 标签文字 + 同名序号
+     * 序号只用来拆同名的情况, 不参与排序 —— 顺序仍然由 registry 的 order 决定。
+     *
+     * 分隔符用 '::' 而不是控制字符: 合成 id 会进 DOM 属性, NUL 在 HTML 里会被
+     * 替换成 U+FFFD, 于是 querySelector 按它找元素就永远找不到 (焦点跟不上的根因)。
+     */
+    const tabs = useMemo(() => {
+      const seen = new Map<string, number>()
+      return entries.map((entry, index) => {
+        const raw = typeof entry.meta?.label === 'string' ? entry.meta.label.trim() : ''
+        const label = raw || entry.pluginId
+        const base = `${entry.pluginId}::${label}`
+        const n = seen.get(base) ?? 0
+        seen.set(base, n + 1)
+        return { entry, label, raw, index, key: n === 0 ? base : `${base}::${n}` }
+      })
+    }, [entries])
+
+    const active = tabs.find((tab) => tab.key === activeKey) ?? tabs[0]
+
+    useEffect(() => {
+      if (tabs.length === 0) {
+        if (activeKey !== undefined) setActiveKey(undefined)
+        return
+      }
+      if (!activeKey || !tabs.some((tab) => tab.key === activeKey)) {
+        setActiveKey(tabs[0]?.key)
+      }
+    }, [activeKey, tabs])
+
+    /**
+     * 键盘: tablist 的标准约定是**漫游 tabindex** —— 整个标签栏在 Tab 序列里只占一个停靠点,
+     * 标签之间用方向键走。做不到这一点的 tablist, 键盘用户要按十几次 Tab 才能切标签。
+     */
+    const listRef = useRef<HTMLDivElement>(null)
+    const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+      if (tabs.length === 0) return
+      const current = tabs.findIndex((tab) => tab.key === active?.key)
+      let next = current
+      if (event.key === 'ArrowRight') next = (current + 1) % tabs.length
+      else if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length
+      else if (event.key === 'Home') next = 0
+      else if (event.key === 'End') next = tabs.length - 1
+      else return
+      event.preventDefault()
+      const target = tabs[next]
+      if (!target) return
+      setActiveKey(target.key)
+      // 焦点跟着走, 否则方向键切了标签但焦点还留在旧按钮上, 读屏与视觉都对不上。
+      //
+      // 按**下标**取, 不按 data 属性取: 合成 id 里可能带 pluginId 的任意字符,
+      // 用属性选择器去匹配它等于给自己埋一个"有时候失焦"的坑。
+      const buttons = listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+      buttons?.[next]?.focus()
+    }
+
+    if (!allowed) return null
+    if (!active) return fallback ?? null
+
+    return (
+      <section className={tabStyles.tabs} data-slot-tabs={name}>
+        <div
+          className={tabStyles.tabList}
+          role="tablist"
+          aria-label="面板标签页"
+          ref={listRef}
+          onKeyDown={onKeyDown}
+        >
+          {tabs.map((tab) => {
+            const selected = tab.key === active.key
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                className={tabStyles.tab}
+                role="tab"
+                aria-selected={selected}
+                // 漫游 tabindex: 只有选中的那个能 Tab 到, 其余用方向键。
+                tabIndex={selected ? 0 : -1}
+                data-active={selected ? '' : undefined}
+                // 没有 label 时退回技术 id —— 用等宽小字标明它是 id, 不是标题。
+                data-mono={tab.raw ? undefined : ''}
+                data-tab-key={tab.key}
+                onClick={() => setActiveKey(tab.key)}
+              >
+                {tab.label}
+              </button>
+            )
+          })}
+        </div>
+        <div className={tabStyles.tabPanel} role="tabpanel">
+          {renderEntry(active.entry, name, props)}
+        </div>
+      </section>
+    )
+  }
+
   Slot.displayName = 'Slot'
   Chain.displayName = 'SlotChain'
+  Tabs.displayName = 'SlotTabs'
 
-  const renderer: SlotRenderer = Object.assign(Slot, { Chain })
+  const renderer: SlotRenderer = Object.assign(Slot, { Chain, Tabs })
   return renderer
 }
 

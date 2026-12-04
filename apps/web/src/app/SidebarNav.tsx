@@ -58,7 +58,8 @@ export function SidebarNav({
         定时任务
       </button>
 
-      {/* 通用工具位：主题、计算器等独立前端插件从这里挂入，核心不 import 具体实现。 */}
+      {/* 标准左侧入口。功能型插件用 sidebar.panellist；utility 保留给旧插件。 */}
+      <Slot name="sidebar.panellist" props={{ activePluginRoute, openPluginRoute }} />
       <Slot name="sidebar.utility" props={{ themeMode, onThemeChange, activePluginRoute, openPluginRoute }} />
 
       {pluginCount > 0 && (

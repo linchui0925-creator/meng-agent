@@ -1,8 +1,8 @@
 /**
- * 工具结果裁剪：只改本次送给模型的表层，不改会话事件流。
+ * 无模型的工具结果头尾剪枝。
  *
- * 这是 Anthropic 式上下文管理的第一步：旧工具输出通常信息密度最低，
- * 先保留头部、尾部和省略标记；真正不够时再做摘要压缩。
+ * 生产路径先执行这一层；如果剪完已低于上下文压力阈值，就完全不调用摘要模型。
+ * 原始工具事件仍留在 append-only 会话日志里，这里只改变模型当前看到的表层。
  */
 import type { ContentBlock, Message } from '@meng/llm'
 
@@ -10,6 +10,20 @@ export interface PruneOptions {
   thresholdChars: number
   headChars: number
   tailChars: number
+}
+
+export interface ToolResultReplacement {
+  callId?: string
+  originalChars: number
+  summary: string
+}
+
+export interface PruneResult {
+  messages: Message[]
+  pruned: number
+  beforeChars: number
+  afterChars: number
+  replacements: ToolResultReplacement[]
 }
 
 export const DEFAULT_PRUNE: PruneOptions = {
@@ -21,10 +35,11 @@ export const DEFAULT_PRUNE: PruneOptions = {
 export function pruneToolResults(
   messages: readonly Message[],
   options: PruneOptions = DEFAULT_PRUNE,
-): { messages: Message[]; pruned: number; beforeChars: number; afterChars: number } {
+): PruneResult {
   let pruned = 0
   let beforeChars = 0
   let afterChars = 0
+  const replacements: ToolResultReplacement[] = []
   const next = messages.map((message) => {
     let changed = false
     const content = message.content.map((block) => {
@@ -37,15 +52,29 @@ export function pruneToolResults(
       const text = block.content.map(blockText).join('')
       beforeChars += text.length
       const clipped = clip(text, options)
-      if (clipped !== text) changed = true
-      afterChars += clipped.length
-      if (clipped === text) return block
+      if (clipped === text) {
+        afterChars += text.length
+        return block
+      }
+      changed = true
       pruned++
-      return { ...block, content: [{ type: 'text', text: clipped } as ContentBlock] }
+      afterChars += clipped.length
+      const nonText = block.content.filter((item) => item.type !== 'text')
+      replacements.push({
+        ...(block.toolCallId ? { callId: block.toolCallId } : {}),
+        originalChars: text.length,
+        summary: clipped,
+      })
+      return {
+        ...block,
+        content: [{ type: 'text', text: clipped } as ContentBlock, ...nonText],
+        truncated: true,
+        bytes: text.length,
+      }
     })
     return changed ? { ...message, content } : message
   })
-  return { messages: next, pruned, beforeChars, afterChars }
+  return { messages: next, pruned, beforeChars, afterChars, replacements }
 }
 
 function clip(text: string, options: PruneOptions): string {

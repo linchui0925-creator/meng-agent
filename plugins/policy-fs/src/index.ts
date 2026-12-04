@@ -96,7 +96,8 @@ export const invariant = defineInvariant('@meng/plugin-policy-fs', [
       const rel = (p: string) => relative(root, p) || '.'
 
       // 1) 敏感路径: 未读、也不存在, 单独验证 noWrite 命中
-      const sensitive: FsIntent = { kind: 'write', path: resolve(root, '.env'), root, rel: rel('.env'), exists: false }
+      const sensitivePath = resolve(root, '.env')
+      const sensitive: FsIntent = { kind: 'write', path: sensitivePath, root, rel: rel(sensitivePath), exists: false }
       await expectVeto(ctx, 'fs/write-intent', sensitive, 'FS_SENSITIVE')
 
       // 2) 先读后写: 存在但没读过 (README 在 boot 阶段不会经 seam 被读)

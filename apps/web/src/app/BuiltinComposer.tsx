@@ -72,6 +72,7 @@ export function BuiltinComposer({
   attachments,
   addFiles,
   removeAttachment,
+  retryAttachment,
   referenceRoot,
   listFiles,
   insertReference,
@@ -89,6 +90,7 @@ export function BuiltinComposer({
   const uploading = attachments.some((item) => item.status === 'uploading')
   const hasReady = attachments.some((item) => item.status === 'ready' && item.attachmentId !== undefined)
   const fileInput = useRef<HTMLInputElement>(null)
+  const composerInput = useRef<HTMLTextAreaElement>(null)
   const dragDepth = useRef(0)
   const [dragging, setDragging] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -264,25 +266,21 @@ export function BuiltinComposer({
           })}
         </div>
       )}
-      <div className={styles.composer} data-busy={busy ? '' : undefined}>
+      <div className={styles.composer} data-meng-composer="" data-busy={busy ? '' : undefined}>
         <ComposerGlow />
         <div className={styles.composerInputRow}>
-          <ComposerPlus
-            onPickFiles={() => fileInput.current?.click()}
-            onPickReference={() => setPickerOpen(true)}
-            {...(onStartBackgroundCommand === undefined ? {} : { onBackgroundCommand: () => setBackgroundOpen(true) })}
-          />
           {/* 输入框工具条: 附件 / 引用。空着时容器整体不占宽 (CSS :empty) */}
           <div className={styles.composerActions}>
             <Slot name="composer.actions" props={{ value, busy, online, sessionId, ensureSession }} />
           </div>
           <Textarea
+            ref={composerInput}
             variant="bare"
             autoGrow
             rows={1}
             value={value}
             disabled={blocked}
-            placeholder={blocked ? '先回答上面的问题' : busy ? '继续输入，回车排队…' : '说点什么…'}
+            placeholder={blocked ? '先回答上面的问题' : busy ? '继续输入，回车排队…' : '给梦发消息...'}
             aria-label="输入消息"
             onChange={(event) => setValue(event.target.value)}
             onPaste={(event) => {
@@ -301,21 +299,33 @@ export function BuiltinComposer({
                 event.preventDefault()
                 if (busy && (event.metaKey || event.ctrlKey)) sendNow()
                 else send()
+                requestAnimationFrame(() => composerInput.current?.focus())
               }
             }}
           />
         </div>
 
-        <AttachmentStrip items={attachments} remove={removeAttachment} />
+        <AttachmentStrip items={attachments} remove={removeAttachment} retry={retryAttachment} />
 
         <div className={styles.composerBottom}>
+          <ComposerPlus
+            onPickFiles={() => fileInput.current?.click()}
+            onPickReference={() => setPickerOpen(true)}
+            {...(onStartBackgroundCommand === undefined ? {} : { onBackgroundCommand: () => setBackgroundOpen(true) })}
+          />
           {controls !== undefined ? <ComposerBar controls={controls} /> : null}
           <button
             type="button"
             className={styles.send}
+            data-composer-send=""
             aria-label={busy ? '停止当前轮' : '发送'}
+            title={busy ? '停止当前轮（Esc）' : '发送（Enter）'}
             disabled={busy ? false : (blocked || uploading || (!value.trim() && !hasReady))}
-            onClick={busy ? stop : send}
+            onClick={() => {
+              if (busy) stop()
+              else send()
+              requestAnimationFrame(() => composerInput.current?.focus())
+            }}
           >
             {busy ? (stopping ? <Spinner label="正在停止" /> : <StopIcon />) : <SendIcon />}
           </button>
@@ -329,10 +339,10 @@ export function BuiltinComposer({
           {busy ? (
             <><Kbd>Enter</Kbd> 排队 · <Kbd>Ctrl/⌘</Kbd>+<Kbd>Enter</Kbd> 立即插入 · <Kbd>Esc</Kbd> 停止</>
           ) : (
-            <><Kbd>Enter</Kbd> 发送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 换行 · 可拖入图片</>
+            <><Kbd>Enter</Kbd> 发送 · <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> 换行 · <Kbd>⌘K</Kbd> 命令 · 可拖入图片</>
           )}
         </span>
-        <span>{online ? '事件流已连接' : status}</span>
+        {!online && <span>{status}</span>}
       </div>
 
       <ReferencePicker

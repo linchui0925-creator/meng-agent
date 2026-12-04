@@ -13,6 +13,7 @@ import {
   type PluginCatalog,
 } from './catalog.ts'
 import { uninstallPlugin, type InstallResult, type UninstallResult } from './install.ts'
+import { assertNoSelfReplace, detectReplacesConflicts, ReplacesApprovalRequiredError, type ReplaceConflict } from './replaces.ts'
 import { PublisherStore, type PublisherRecord } from './publishers.ts'
 import { readSignature } from './signing.ts'
 import { OfficialSourceStore, type OfficialSource, type OfficialSourcePatch } from './sources.ts'
@@ -46,6 +47,8 @@ export interface MarketLibraryPlugin {
   restartRequired: boolean
   configurable: boolean
   client: boolean
+  /** 这个插件声明要顶替谁, 以及用户批没批准。给插件中心展示 + 撤销用。 */
+  replaces?: ReplaceConflict[]
 }
 
 export interface MarketDashboard {
@@ -74,6 +77,8 @@ export interface MarketInstallInput {
   trustStore?: string
   requireSignature?: boolean
   revocations?: unknown
+  /** 用户明确确认放行的替换键。没批准 = 不安装 (抛 ReplacesApprovalRequiredError)。 */
+  approveReplaces?: string[]
 }
 
 export class MarketOperations {
@@ -121,6 +126,17 @@ export class MarketOperations {
     }))
   }
 
+  /** 已安装包声明的替换 + 用户批准状态。包读不到就当没有。 */
+  private replacesOf(packageName: string): ReplaceConflict[] {
+    const packageDir = join(this.paths.profileDir, 'node_modules', ...packageName.split('/'))
+    if (!existsSync(join(packageDir, 'package.json'))) return []
+    try {
+      return detectReplacesConflicts(this.paths.profileDir, packageDir, packageName, this.graph)
+    } catch {
+      return []
+    }
+  }
+
   private pluginIdOf(packageName: string): string {
     try {
       const file = join(this.paths.profileDir, 'node_modules', ...packageName.split('/'), 'package.json')
@@ -146,6 +162,7 @@ export class MarketOperations {
       const runtime = node?.status ?? 'discovered'
       const active = runtime === 'active'
       const restartRequired = runtime === 'failed' || runtime === 'pending' || item.enabled !== active
+      const replaces = this.replacesOf(item.name)
       rows.push({
         id: node?.id ?? item.pluginId,
         name: node?.id ?? item.pluginId,
@@ -157,6 +174,7 @@ export class MarketOperations {
         restartRequired,
         configurable: true,
         client: Boolean(node?.client),
+        ...(replaces.length ? { replaces } : {}),
       })
     }
 
@@ -285,18 +303,61 @@ export class MarketOperations {
         ...(signature ? { catalogSignature: signature, requireCatalogSignature: true } : {}),
         ...(isRevocationList(input.revocations) ? { revocations: input.revocations } : {}),
         ...(publishers.length > 0 ? { publisherStore: this.paths.publishersFile } : {}),
+        ...(input.approveReplaces ? { approveReplaces: input.approveReplaces } : {}),
+        ...(this.graph ? { graph: this.graph } : {}),
         telemetryDir: this.paths.telemetryDir,
       },
     )
     return result
   }
 
-  setPlugin(name: string, enabled: boolean): { name: string; enabled: boolean; restartRequired: true } {
+  setPlugin(
+    name: string,
+    enabled: boolean,
+    approveReplaces?: readonly string[],
+  ): { name: string; enabled: boolean; restartRequired: true } {
     const store = new ProfileStore(this.paths.profileDir)
     const item = store.list().find((entry) => entry.name === name)
     if (!item) throw new Error(`外部插件不存在: ${name}`)
+    // 启用 = 给它一次顶替别人的机会, 所以必须重新过一遍审批闸门。
+    // 关掉不拦: 关掉只会让它不再顶替, 没有任何东西被抢走。
+    if (enabled) this.assertEnableApproved(name, store, approveReplaces)
     store.setEnabled(name, enabled)
     return { name, enabled, restartRequired: true }
+  }
+
+  /**
+   * 启用前的替换审批。缺批准 → 抛 ReplacesApprovalRequiredError, **不写 profile**。
+   * 调用方 (web op) 必须把它变成"问用户", 取消 = 保持关闭。
+   */
+  private assertEnableApproved(name: string, store: ProfileStore, approveReplaces?: readonly string[]): void {
+    const packageDir = join(this.paths.profileDir, 'node_modules', ...name.split('/'))
+    if (!existsSync(join(packageDir, 'package.json'))) return
+    assertNoSelfReplace(packageDir, name, this.pluginIdOf(name))
+    const conflicts = detectReplacesConflicts(this.paths.profileDir, packageDir, name, this.graph)
+    const declared = new Set(conflicts.map((item) => item.key))
+    // 用户这次点头的 key 才算数; 乱给一个没声明的 key 不能放行。
+    const granted = new Set([
+      ...store.replacesApproved(name),
+      ...(approveReplaces ?? []).filter((key) => declared.has(key)),
+    ])
+    const missing = conflicts.filter((item) => !granted.has(item.key))
+    if (missing.length) throw new ReplacesApprovalRequiredError(name, missing)
+    const fresh = conflicts.filter((item) => !store.replacesApproved(name).includes(item.key))
+    if (fresh.length) {
+      store.setReplacesApproved(name, [...new Set([...store.replacesApproved(name), ...fresh.map((item) => item.key)])])
+    }
+  }
+
+  /**
+   * 撤销这个插件的全部替换批准。插件留着, 重启后不再顶替任何人
+   * (被它顶掉的那一方会在下次装载时正常回来)。
+   */
+  revokeReplaces(name: string): { name: string; revoked: true; restartRequired: true } {
+    const store = new ProfileStore(this.paths.profileDir)
+    if (!store.list().some((entry) => entry.name === name)) throw new Error(`外部插件不存在: ${name}`)
+    store.clearReplacesApproved(name)
+    return { name, revoked: true, restartRequired: true }
   }
 
   uninstall(name: string): UninstallResult {

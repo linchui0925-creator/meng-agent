@@ -11,6 +11,7 @@
     "@meng/prompt": "workspace:*",
     "@meng/session": "workspace:*",
     "@meng/task-router": "workspace:*",
-    "@meng/tools": "workspace:*"
+    "@meng/tools": "workspace:*",
+    "@meng/run-state": "workspace:*"
   }
 }

@@ -47,6 +47,11 @@ export interface ProfileDiscovery {
   dir: string
   plugins: ProfilePlugin[]
   warnings: string[]
+  /**
+   * 用户已经确认过的替换批准。键 = 包名 (`row.name`) 或插件 id (`row.id`),
+   * 值 = 已批准的替换键 (`kind:target`)。装载器只认这份记录 —— 没批准就不许顶替。
+   */
+  approvals: Record<string, string[]>
 }
 
 /**
@@ -58,7 +63,7 @@ export interface ProfileDiscovery {
 export function discoverProfilePlugins(profileDir: string, warn: (message: string) => void = () => {}): ProfileDiscovery {
   const dir = resolve(profileDir)
   const profileFile = join(dir, 'package.json')
-  if (!existsSync(profileFile)) return { dir, plugins: [], warnings: [] }
+  if (!existsSync(profileFile)) return { dir, plugins: [], warnings: [], approvals: {} }
 
   const warnings: string[] = []
   const report = (message: string): void => {
@@ -71,7 +76,7 @@ export function discoverProfilePlugins(profileDir: string, warn: (message: strin
     profile = JSON.parse(readFileSync(profileFile, 'utf8')) as ProfilePackageJson
   } catch (error) {
     report(`profile 清单无法读取: ${errorText(error)}`)
-    return { dir, plugins: [], warnings }
+    return { dir, plugins: [], warnings, approvals: {} }
   }
 
   const profileMeta = profile.meng?.profile
@@ -80,10 +85,16 @@ export function discoverProfilePlugins(profileDir: string, warn: (message: strin
     : []
   const seen = new Set<string>()
   const plugins: ProfilePlugin[] = []
+  const approvals: Record<string, string[]> = {}
 
   for (const packageName of bundles) {
     const config = profileMeta?.plugins?.[packageName]
     if (config?.enabled === false) continue
+    // 批准记录跟着"启用"走: 关掉的插件不该在重启后偷偷顶替别人。
+    const approved = Array.isArray(config?.['replacesApproved'])
+      ? config['replacesApproved'].filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+      : []
+    if (approved.length) approvals[packageName] = approved
 
     const root = join(dir, 'node_modules', ...packageName.split('/'))
     const packageFile = join(root, 'package.json')
@@ -128,6 +139,7 @@ export function discoverProfilePlugins(profileDir: string, warn: (message: strin
     }
 
     const clientDir = resolveClientDir(root, pkg, packageName, report)
+    if (approved.length && approvals[packageName]) approvals[pluginId] = approved
     seen.add(pluginId)
     plugins.push({
       packageName,
@@ -139,7 +151,7 @@ export function discoverProfilePlugins(profileDir: string, warn: (message: strin
     })
   }
 
-  return { dir, plugins, warnings }
+  return { dir, plugins, warnings, approvals }
 }
 
 export function workspacePeerRoot(peer: string): string | undefined {

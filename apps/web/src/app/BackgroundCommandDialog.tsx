@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import styles from './BackgroundCommandDialog.module.css'
 
@@ -15,13 +15,26 @@ export function BackgroundCommandDialog({
   const [description, setDescription] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const previousFocus = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (!open) {
       setBusy(false)
       setError(undefined)
-      return
     }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    return () => {
+      previousFocus.current?.focus()
+      previousFocus.current = null
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === 'Escape' && !busy) onClose()
     }

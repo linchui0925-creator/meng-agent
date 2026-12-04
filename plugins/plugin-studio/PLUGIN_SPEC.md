@@ -32,6 +32,7 @@ plugin-id/
 - 前端包声明 `meng.client.platforms`、`immediately`、`slots`。
 - 适配器包声明 `meng.adapter`、`meng.compatibility`、`meng.permissions`；可选
   `meng.install`、`meng.activationEvents`、`meng.sharedPackages`。
+- 要顶替已有功能时声明 `meng.replaces`，见「替换已有功能」。
 - 不得使用 `private: true`。
 
 `exports["."]` 同时提供 `types` 和 `default`，使包自引用和现有 loader 都能解析。
@@ -125,7 +126,7 @@ profile 的 `package.json`：
 - `apply(ctx, config)`：注册工具、提示、事件或服务。
 - `invariant`：至少一条真实健康检查。
 
-使用 `ctx.get(name)` 获取其他模块能力，不导入其他插件内部文件。所有注册使用 `ctx.effect`，确保失败回滚和卸载清理。工具写操作设置 `mutates: true`，长任务设置 `timeoutMs` 并处理 `call.signal`。
+使用 `ctx.get(name)` 获取其他模块能力，不导入其他插件内部文件。所有注册使用 `ctx.effect`，确保失败回滚和卸载清理。工具写操作设置 `mutates: true`，长任务设置 `timeoutMs` 并处理 `call.signal`。工具名在整个 Dream 中唯一；默认使用 `<plugin-id>_<action>`，安装时若与已启用插件冲突会拒绝。
 
 ## 前端入口
 
@@ -139,20 +140,32 @@ profile 的 `package.json`：
 
 ### 功能型侧栏插件
 
-`kind: "frontend"` 且 `slot: "sidebar.utility"` 时，工坊生成通用功能页脚手架：
+`kind: "frontend" | "fullstack"`、`slot: "sidebar.panellist"` 且 `uiMode: "feature"` 时，工坊生成通用功能页脚手架：
 
 - `client-entry.tsx` 固定调用 `mountSidebarFeature(...)`。
 - `feature.tsx` 用一行 `defineSidebarFeature({ title, icon, view })` 声明业务页面。
-- 自动占用 `sidebar.utility` 和 `plugin.view`。
+- 自动占用 `sidebar.panellist` 和 `main`。
 - UI 路由自动分配为 `/plugins/<plugin-id>`。
 - 页面壳统一负责返回、标题、滚动、焦点和卸载；业务只改 `feature.tsx` / `feature.css`。
+- `fullstack` 同时生成后端工具入口和网页 op，不需要再读宿主源码补接线。
+
+### 前后端调用
+
+功能页的 `view` 会收到 `invoke(op, payload)`。
+
+- 浏览器只调用后端已注册的网页 op，不直接调用 AI 工具。
+- 后端用 `ctx.get("web").op("<plugin-id>.action", handler)` 暴露页面操作。
+- AI 工具用 `ctx.get("tools").register(...)` 单独注册；两者可复用同一业务函数。
+- 数据目录从 `MENG_DATA_DIR` 派生，插件数据写入 `<dataDir>/<plugin-id>/`。
 
 ### 自由 UI 插件
 
 宠物、悬浮球、环境动效、画布或整窗实验界面不使用功能页壳。它们只能使用宿主已经声明的 slot：
 
 - `root`：框架预置根插槽，完整替换根渲染树。
-- `sidebar.utility` 等 root-scoped slot：可以挂一个锚点组件，再由插件用 portal 渲染屏幕级视觉。
+- 左侧入口用 `sidebar.panellist`；设置页用 `settings.section`；主面板用 `main`；右侧标签页用 `sidebar.right.pane.tab`。
+- 宠物、悬浮球和全局浮层用 `shell.overlay`，不要再从侧栏组件里 portal 模拟。
+- 对话区装饰用 `conversation.decorations` 或对话组件自己声明的子 slot。
 - `composer` / `conversation.message` / 其他已有 slot：只替换对应结构。
 
 自由 UI 插件拥有完整视觉控制权，但必须自行清理 DOM、事件、定时器、全局样式和 Canvas/WebGL 资源。
@@ -160,6 +173,37 @@ profile 的 `package.json`：
 ## 外部功能适配
 
 外部源码默认只读，适配结果写入不存在的新目录。保留原功能的输入、输出和错误边界，将入口改为梦的生命周期与能力注入，不复制密钥，不执行来源不明的安装脚本。
+
+## 替换已有功能
+
+插件可以声明「我要顶替谁」。**只声明不生效**：必须用户在插件中心点头，批准记录写进
+profile，装载时「声明 + 已批准」齐全才真的顶替，并留下一条 shadow 记录。用户随时可以
+撤销，撤销后被顶掉的一方在下次装载时回来。
+
+```json
+{
+  "meng": {
+    "replaces": [
+      { "kind": "capability", "target": "loop", "reason": "更省 token 的循环实现" },
+      { "kind": "tool", "target": "read", "reason": "带缓存的 read" },
+      { "kind": "prompt-section", "target": "core/persona", "reason": "换一套人设" },
+      { "kind": "policy", "target": "write", "reason": "写文件前先备份" },
+      { "kind": "plugin", "target": "dsh-purge", "reason": "整套换掉" }
+    ]
+  }
+}
+```
+
+规则：
+
+- `kind` 只接受 `capability` / `tool` / `prompt-section` / `policy` / `plugin`；
+  `target` 是被顶替的资源 id（能力面名、工具名、提示分区 id、策略 id、插件 id 或包名）。
+- `reason` 建议必写：安装时原样摆给用户看，没写理由的声明只会得到一条警告。
+- 批准按 `kind:target` 逐条记录；用户没点头的条目不装，乱给一个没声明的 key 也不算数。
+- 不许顶替自己（`kind: plugin` 且 `target` 是自己的 id 或包名）：清单写错，直接拒，不弹窗。
+- 同一个 key 被两个插件声明 = 装载冲突，两个都装不上。
+- 用户取消 = 一个字节都不写；启用同样要过这道闸门，关掉不拦。
+- 增强型资源（waterfall / priority / chain slot）不需要声明，它们本来就能叠加。
 
 ## 签名与市场
 

@@ -28,11 +28,14 @@
 :root {
   color-scheme: light dark;
 
-  /* 字体: 中文优先落到系统黑体, 等宽用于代码与工具输出 */
-  --meng-specific-font-sans: 'LXGW WenKai', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
-    -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --meng-specific-font-display: 'LXGW WenKai', 'PingFang SC', 'Hiragino Sans GB',
-    -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  /* 字体: 走系统栈, 不加载 webfont。
+     之前第一位是 LXGW WenKai(楷体): 它是**手写感**的字体, 放在界面里会把正文、
+     标签、数字全部染成文艺腔, 而且中英混排的字宽不一致, 整栏读起来发虚。
+     界面字体交给系统(苹方/思源/雅黑), 等宽用于代码与工具输出。 */
+  --meng-specific-font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  --meng-specific-font-display: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif;
   --meng-specific-font-mono: 'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas,
     'Liberation Mono', monospace;
 
@@ -78,9 +81,12 @@
   --meng-specific-row-h: 30px;
 
   /* 布局 */
-  --meng-specific-sidebar-w: 264px;
-  --meng-specific-content-max: min(1040px, 100%);
-  --meng-specific-composer-max: min(960px, 100%);
+  --meng-specific-sidebar-w: 248px;
+  /* 一条 760 的阅读带, 消息流 / 执行过程 / 输入框**共用同一个值**。
+     之前正文 1040、输入框 960, 两者各自居中就错开了 40px —— 那正是「输入框和会话内容
+     位置偏移」的来源, 不是组件算错了, 是两个宽度本来就不一样。 */
+  --meng-specific-content-max: min(760px, 100%);
+  --meng-specific-composer-max: var(--meng-specific-content-max);
   /* 状态面板宽。比侧栏窄一点: 它装的是等宽的 id 与状态词, 不需要 248。
    * 268 = 12 个等宽字符 + 两侧内边距, 刚好装下 "meng-plugin-xx 等依赖" 这一类最长组合 */
   --meng-specific-panel-w: 268px;
@@ -171,14 +177,14 @@ html[data-density='compact'] {
    * canvas 比白面板**深一档** (#eceef3): 早先两边都是接近白的 (#f6f6f7 vs #fff),
    * 结果是「白底白框」—— 面板既没有边也没有影子, 就糊在背景里, 怎么调间距都像
    * 蒙了一层雾。深一档之后, 白色面板自己就立起来了, 不用再靠阴影硬撑。 */
-  --meng-alias-bg-canvas: #eceef3;
+  --meng-alias-bg-canvas: #f6f7f9;
   --meng-alias-bg-surface: #ffffff;
   --meng-alias-bg-raised: #ffffff;
   --meng-alias-bg-overlay: #ffffff;
-  --meng-alias-bg-inset: #f3f4f8;
-  --meng-alias-bg-hover: #e8eaf0;
-  --meng-alias-bg-active: #dfe2ea;
-  --meng-alias-bg-selected: #e6eefc;
+  --meng-alias-bg-inset: #f1f2f5;
+  --meng-alias-bg-hover: #eef0f3;
+  --meng-alias-bg-active: #e4e7ec;
+  --meng-alias-bg-selected: #e9f0fe;
   /* 磨砂表面与柔光只负责层级，正文仍使用高对比度文字令牌。
    *
    * 玻璃不透明度从 62% 提到 78%: 62% 的白叠在近白画布上, 磨砂等于没磨,
@@ -212,8 +218,8 @@ html[data-density='compact'] {
   --meng-alias-fg-code: #2b2d31;
 
   /* 描边: 按层级而不是按颜色命名, 深浅主题各自取值 */
-  --meng-alias-border-l1: #e3e4e8;
-  --meng-alias-border-l2: #d2d4d9;
+  --meng-alias-border-l1: #e8e9ed;
+  --meng-alias-border-l2: #d9dbe0;
   --meng-alias-border-l3: #b7bac0;
 
   /* 语义色: 单一高饱和 accent, 其余只做状态提示。
@@ -382,4 +388,89 @@ body {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* ══════════════════════════ 动效内核 (P0) ══════════════════════════ */
+
+/*
+ * 现有 --meng-specific-dur-fast/base/slow (90/160/240) 是给「状态变化」用的, 组件
+ * 已经在用, 不动。这里补的是**成段动作**要用的时长与曲线:
+ *
+ *   micro  140  悬停底色、图标变形 —— 低于 100ms 会被看成闪烁
+ *   pop    220  按钮按下回弹、步骤行展开
+ *   panel  320  面板/浮层展开收起
+ *   travel 420  跨区域移动 (飞行消息)
+ *
+ * 三条曲线各有分工, 别混用:
+ *   out     元素进场 / 展开 (先快后慢, 收尾要稳)
+ *   inout   元素在两个稳定态之间移动
+ *   spring  面板展开 —— 唯一允许过冲的一条, 过冲约 4%, 再多就显廉价
+ *
+ * spring 用 linear() 写一条阻尼弹簧 (阻尼比 0.7), 免得引运行时动画库:
+ * 一条曲线就能表达弹簧, 不需要 JS 每帧算。
+ */
+:root {
+  --meng-specific-dur-micro: 140ms;
+  --meng-specific-dur-pop: 220ms;
+  --meng-specific-dur-panel: 320ms;
+  --meng-specific-dur-travel: 420ms;
+
+  --meng-specific-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --meng-specific-ease-inout: cubic-bezier(0.45, 0, 0.2, 1);
+  --meng-specific-ease-spring: linear(
+    0 0%,
+    0.0863 7.14%,
+    0.2736 14.29%,
+    0.4845 21.43%,
+    0.6748 28.57%,
+    0.8248 35.71%,
+    0.9304 42.86%,
+    0.9964 50%,
+    1.0314 57.14%,
+    1.0448 64.29%,
+    1.0448 71.43%,
+    1.0378 78.57%,
+    1.0283 85.71%,
+    1.0189 92.86%,
+    1 100%
+  );
+}
+
+/*
+ * 等级色 (ok / warning / critical)。
+ *
+ * 为什么不直接用 --meng-alias-positive / warning / danger: 那三个是**文字色**,
+ * 按正文对比度调过; 而环、条、点这类 2px 级的细线用同一个色会显得发灰、读不出
+ * 等级。所以分三套, 全部从现有语义色派生, 不新增第二个色源:
+ *
+ *   -fill     环 / 条 / 点: 比文字色更饱和一档
+ *   -text     文字与细字形: 就是语义色本身
+ *   -on-glass 画在玻璃面上: 玻璃会透出底色, 要再压一档才稳
+ *
+ * 一条硬规矩: 等级色**只表达等级**, 不表达「可点」(那是 accent) 也不表达
+ * 「正在动」(那是 live)。三件事混在一个色里, 用户就得靠猜。
+ */
+:root,
+[data-theme='light'] {
+  --meng-alias-level-ok-fill: color-mix(in srgb, var(--meng-alias-positive) 82%, var(--meng-alias-bg-surface));
+  --meng-alias-level-warning-fill: color-mix(in srgb, var(--meng-alias-warning) 86%, var(--meng-alias-bg-surface));
+  --meng-alias-level-critical-fill: color-mix(in srgb, var(--meng-alias-danger) 88%, var(--meng-alias-bg-surface));
+  --meng-alias-level-ok-text: var(--meng-alias-positive);
+  --meng-alias-level-warning-text: var(--meng-alias-warning);
+  --meng-alias-level-critical-text: var(--meng-alias-danger);
+  --meng-alias-level-ok-on-glass: color-mix(in srgb, var(--meng-alias-positive) 70%, var(--meng-alias-fg-primary));
+  --meng-alias-level-warning-on-glass: color-mix(in srgb, var(--meng-alias-warning) 70%, var(--meng-alias-fg-primary));
+  --meng-alias-level-critical-on-glass: color-mix(in srgb, var(--meng-alias-danger) 72%, var(--meng-alias-fg-primary));
+}
+
+[data-theme='dark'] {
+  --meng-alias-level-ok-fill: color-mix(in srgb, var(--meng-alias-positive) 88%, var(--meng-alias-bg-surface));
+  --meng-alias-level-warning-fill: color-mix(in srgb, var(--meng-alias-warning) 90%, var(--meng-alias-bg-surface));
+  --meng-alias-level-critical-fill: color-mix(in srgb, var(--meng-alias-danger) 92%, var(--meng-alias-bg-surface));
+  --meng-alias-level-ok-text: var(--meng-alias-positive);
+  --meng-alias-level-warning-text: var(--meng-alias-warning);
+  --meng-alias-level-critical-text: var(--meng-alias-danger);
+  --meng-alias-level-ok-on-glass: color-mix(in srgb, var(--meng-alias-positive) 72%, var(--meng-alias-fg-primary));
+  --meng-alias-level-warning-on-glass: color-mix(in srgb, var(--meng-alias-warning) 72%, var(--meng-alias-fg-primary));
+  --meng-alias-level-critical-on-glass: color-mix(in srgb, var(--meng-alias-danger) 74%, var(--meng-alias-fg-primary));
 }

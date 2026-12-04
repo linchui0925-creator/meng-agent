@@ -1,0 +1,13 @@
+source:
+  kind: ui
+  package: "@meng/plugin-plane-flight"
+runtime:
+  mode: in-process
+  dataRoot: .meng/plane-flight
+capabilities:
+  prompt: true
+  tools: [plane-flight_echo]
+compatibility:
+  reusable: []
+  mapped: [prompt, tools]
+  unsupported: []

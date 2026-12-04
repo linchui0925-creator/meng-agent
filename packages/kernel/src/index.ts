@@ -13,6 +13,7 @@ import {
   type CheckResult,
   type Ctx,
   type Invariant,
+  type LoadOptions,
   type MountedRow,
   type NodeRecord,
 } from '@meng/core'
@@ -37,8 +38,13 @@ export interface KernelHealth {
 export interface KernelService {
   readonly ctx: Ctx
   readonly graph: StatusGraph
-  /** 后续所有组合清单统一进入跨清单依赖队列。 */
-  mount(files: string[]): Promise<MountedRow[]>
+  /**
+   * 后续所有组合清单统一进入跨清单依赖队列。
+   *
+   * approvals = 用户已经确认过的替换批准 (键 = 包名或行 id, 值 = 已批准的 `kind:target`)。
+   * 没传 = 任何声明替换的行都不许顶替, 装载阶段直接判 failed。
+   */
+  mount(files: string[], options?: LoadOptions): Promise<MountedRow[]>
   /** 运行已装载模块的不变量，并合并 failed / pending 状态。 */
   check(mounted: MountedRow[]): Promise<KernelHealth>
   /** 按装载逆序回收整个模块树，包括 kernel 自己。 */
@@ -55,8 +61,8 @@ export function apply(ctx: Ctx): void {
   const service: KernelService = {
     ctx,
     graph,
-    mount(files) {
-      return loadPatches(ctx, graph, files)
+    mount(files, options) {
+      return loadPatches(ctx, graph, files, options ?? {})
     },
     async check(mounted) {
       const invariants = await collectInvariants(mounted)

@@ -20,14 +20,45 @@ import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import { LLM_CODE, type LLMService, type LlmFailure, type Message, type StreamRequest, type TokenUsage } from '@meng/llm'
 import type { SessionEvent, SessionService } from '@meng/session'
 import type { PromptService } from '@meng/prompt'
-import type { ToolCall, ToolService } from '@meng/tools'
-import { getMemory, provideLoop, type LoopService, type TurnStopVerdict } from '@meng/loop'
+import { isReadOnlyBashCommand, type ToolCall, type ToolResult, type ToolService } from '@meng/tools'
+import { getMemory, getRunToolFilter, provideLoop, type LoopService, type TurnStopVerdict } from '@meng/loop'
 import { getTaskRouter } from '@meng/task-router'
+
+interface EvidencePressureState {
+  keys: Set<string>
+  targetNoEvidenceCounts: Map<string, number>
+  targetNextReminderAt: Map<string, number>
+  recentNoEvidenceTargets: string[]
+  readOnlySinceEvidence: number
+  nextGlobalReminderAt: number
+  researchClaimPending: boolean
+  researchCloseClaims: number
+  researchCallsAfterClose: number
+  researchNextActionCheckAt: number
+  researchNextCheckpointAt?: number
+  researchRefocused: boolean
+  firstArtifactAt?: number
+  /** 下一次「只读探索软提醒」的连续只读次数阈值 */
+  nextExploreNudgeAt: number
+}
+
+const EVIDENCE_REMINDER_STEP = 3
+/**
+ * 连续只读、且一个字都还没写出来时的软提醒间隔。
+ * 只往下一轮模型输入里加一句话, 不额外发监督请求 —— 提醒成本必须远低于它要省下的时间。
+ */
+const EXPLORE_NUDGE_STEP = 6
 
 export const name = 'meng-loop-basic'
 export const inject = ['llm', 'session', 'tools', 'prompt']
 
-export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAfterReads?: number; hardStopSteps?: number; defaultModel?: string }): Disposer {
+export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAfterReads?: number; hardStopSteps?: number; defaultModel?: string; streamStallMs?: number }): Disposer {
+  /**
+   * 流式断档上限。上游代理偶尔会「连上了但再也不吐」——没有报错，也没有 token。
+   * 没有看门狗时用户只能盯着转圈，实测出现过 51 秒才结束的日常问答。
+   * 20 秒没有任何新内容 = 这一次尝试已经死了。
+   */
+  const streamStallMs = Math.max(1000, Math.floor(config.streamStallMs ?? 20_000))
   const checkpointEvery = Math.max(4, Math.floor(config.checkpointEvery ?? 20))
   const checkpointAfterReads = Math.max(4, Math.floor(config.checkpointAfterReads ?? 8))
   const hardStopSteps = Math.max(checkpointEvery, Math.floor(config.hardStopSteps ?? 500))
@@ -56,18 +87,28 @@ export function apply(ctx: Ctx, config: { checkpointEvery?: number; checkpointAf
         ...(input.interruption === undefined ? {} : { interruption: input.interruption }),
         ...(taskRoute ? { taskRoute } : {}),
       }))
+
       const summaries: string[] = []
       const toolTrace: ProgressTool[] = []
       const filesTouched = new Set<string>()
       const excluded = new Set(input.excludeTools ?? [])
       let previousToolNames: Set<string> | undefined
       let consecutiveBlockedCalls = 0
-      const activeTools = () => typeof tools.resolve === 'function'
-        ? tools.resolve({
-            sessionId: input.sessionId,
-            ...(excluded.size > 0 ? { excludeTools: [...excluded] } : {}),
-          }).tools
-        : tools.active().filter((tool) => !excluded.has(tool.name))
+      const activeTools = () => {
+        const resolved = typeof tools.resolve === 'function'
+          ? tools.resolve({
+              sessionId: input.sessionId,
+              ...(excluded.size > 0 ? { excludeTools: [...excluded] } : {}),
+            }).tools
+          : tools.active().filter((tool) => !excluded.has(tool.name))
+        return getRunToolFilter(ctx)?.filter({ sessionId: input.sessionId, tools: resolved }) ?? resolved
+      }
+      const readOnlyTool = (call: ToolCall): boolean => call.name === 'bash'
+        ? isReadOnlyBashCommand(String(call.args.command ?? ''))
+        : tools.isReadOnly?.(call.name) ?? isReadOnlyTool(call)
+      const parallelSafeTool = (call: ToolCall): boolean => call.name === 'bash'
+        ? isReadOnlyBashCommand(String(call.args.command ?? ''))
+        : tools.isParallelSafe?.(call.name) ?? PARALLEL_READ_TOOLS.has(call.name)
       let consecutiveFailures = 0
       let checkpointNudge: string | undefined
       const addCheckpointNudge = (text: string): void => {
@@ -77,29 +118,54 @@ ${text}` : text
       }
       let readOnlyStreak = 0
       let totalToolCalls = 0
+      const evidence: EvidencePressureState = {
+        keys: new Set(),
+        targetNoEvidenceCounts: new Map(),
+        targetNextReminderAt: new Map(),
+        recentNoEvidenceTargets: [],
+        readOnlySinceEvidence: 0,
+        nextGlobalReminderAt: EVIDENCE_REMINDER_STEP,
+        researchClaimPending: false,
+        researchCloseClaims: 0,
+        researchCallsAfterClose: 0,
+        researchNextActionCheckAt: 1,
+        researchRefocused: false,
+        nextExploreNudgeAt: EXPLORE_NUDGE_STEP,
+      }
       let lastCheckpointToolCall = 0
       let deliveryCalls = 0
       let lastDeliveryToolCall = 0
       let stoppingNudged = false
+      let providerAbortRetries = 0
       let firstTextAt: number | undefined
+      let refocusState: { toolCalls: number; evidenceCount: number; artifactAt?: number; deliveryCalls: number } | undefined
+      let finalizing: { reason: string } | undefined
       const startedAt = Date.now()
       const signatureCounts = new Map<string, number>()
+      const readResults = new Map<string, ToolResult>()
 
       for (let turn = 0; ; turn++) {
         if (input.signal?.aborted) {
-          session.append(input.sessionId, 'turn/ended', meta({ reason: 'aborted' }))
+          session.append(input.sessionId, 'turn/ended', meta({ reason: 'aborted', ...abortDetails(input.signal) }))
           yield { type: 'done', reason: 'aborted' }
           return
         }
 
         const model = input.model ?? config.defaultModel ?? ''
         const toolCallsSinceDelivery = totalToolCalls - lastDeliveryToolCall
-        const readOnlyStall = readOnlyStreak >= checkpointAfterReads && totalToolCalls - lastCheckpointToolCall >= checkpointAfterReads
-        const deliveryStall = toolCallsSinceDelivery >= checkpointAfterReads && totalToolCalls - lastCheckpointToolCall >= checkpointAfterReads
+        // dsh 的循环只做步进；这里保留监督器，但只在“只读动作持续没有新增证据”时
+        // 触发。连续读了很多不同源码并有新事实，不应该被当成异常。
+        const readOnlyStall = evidence.readOnlySinceEvidence >= checkpointAfterReads && totalToolCalls - lastCheckpointToolCall >= checkpointAfterReads
+        const deliveryStall = evidence.readOnlySinceEvidence >= checkpointAfterReads && totalToolCalls - lastCheckpointToolCall >= checkpointAfterReads
+        const researchAfterClose = evidence.researchCloseClaims > 0 && evidence.firstArtifactAt === undefined
+        const researchCheckpointDue = researchAfterClose &&
+          evidence.researchCallsAfterClose >= 3 &&
+          totalToolCalls >= (evidence.researchNextCheckpointAt ?? totalToolCalls)
         const shouldCheckpoint = turn > 0 && (
           turn % checkpointEvery === 0 ||
           readOnlyStall ||
           deliveryStall ||
+          researchCheckpointDue ||
           turn >= hardStopSteps
         )
         if (shouldCheckpoint) {
@@ -111,11 +177,12 @@ ${text}` : text
                 source: 'guard' as const,
               }
             : undefined
-          const verdict = forced ?? deliveryStallVerdict({
+          const stall = deliveryStallVerdict({
             deliveryCalls,
             toolCallsSinceDelivery,
             threshold: checkpointAfterReads,
-          }) ?? await progressCheckpoint({
+          })
+          const verdict = forced ?? await progressCheckpoint({
             llm,
             model,
             signal: input.signal,
@@ -125,10 +192,17 @@ ${text}` : text
             filesTouched: [...filesTouched],
             consecutiveFailures,
             readOnlyStreak,
+            readOnlySinceEvidence: evidence.readOnlySinceEvidence,
+            evidenceCount: evidence.keys.size,
+            researchClaimPending: evidence.researchClaimPending,
+            researchCloseClaims: evidence.researchCloseClaims,
+            researchCallsAfterClose: evidence.researchCallsAfterClose,
+            ...(evidence.firstArtifactAt === undefined ? {} : { firstArtifactAt: evidence.firstArtifactAt }),
             totalToolCalls,
             deliveryCalls,
             toolCallsSinceDelivery,
             elapsedMs: Date.now() - startedAt,
+            ...(stall ? { stall } : {}),
           })
           session.append(input.sessionId, 'progress/checkpoint', meta({
             step: turn,
@@ -137,29 +211,87 @@ ${text}` : text
             source: verdict.source,
             ...(verdict.nextFocus ? { nextFocus: verdict.nextFocus } : {}),
           }))
-          if (verdict.decision === 'stop') {
-            const reason = `运行自检中止：${verdict.reason}`
-            session.append(input.sessionId, 'turn/ended', meta({
-              reason: 'error',
-              error: reason,
-              code: 'PROGRESS_CHECKPOINT',
-            }))
-            yield { type: 'done', reason: 'error', error: reason }
-            return
+          if (evidence.researchCloseClaims > 0 && evidence.firstArtifactAt === undefined) {
+            if (verdict.decision === 'refocus') {
+              evidence.researchRefocused = true
+              evidence.researchNextCheckpointAt = totalToolCalls + 2
+              evidence.researchNextActionCheckAt = Math.min(
+                evidence.researchNextActionCheckAt,
+                evidence.researchCallsAfterClose + 1,
+              )
+            } else if (verdict.decision === 'continue') {
+              evidence.researchNextCheckpointAt = totalToolCalls + 4
+            }
           }
-          addCheckpointNudge([
-            '[运行监督器提示]',
-            verdict.reason,
-            ...(verdict.nextFocus ? [`下一步重点：${verdict.nextFocus}`] : []),
-            '这不是新的用户任务；结合现有证据决定继续、换方法或收尾。',
-          ].join('\n'))
+          if (verdict.decision === 'stop') {
+            finalizing = { reason: verdict.reason }
+            addCheckpointNudge([
+              '[Final closeout]',
+              verdict.reason,
+              'Do not call more tools. Answer from the evidence already collected, state any result that remains unverified, and finish this turn.',
+            ].join('\n'))
+          } else if (verdict.decision === 'refocus') {
+            const progressedSinceRefocus = refocusState !== undefined && (
+              evidence.keys.size > refocusState.evidenceCount ||
+              deliveryCalls > refocusState.deliveryCalls ||
+              evidence.firstArtifactAt !== refocusState.artifactAt
+            )
+            if (refocusState && !progressedSinceRefocus) {
+              finalizing = { reason: verdict.reason }
+              addCheckpointNudge([
+                '[Final closeout]',
+                `The supervisor asked for refocus again without new evidence: ${verdict.reason}`,
+                'Stop searching. Use the evidence already gathered to answer the user, or clearly state the single fact or permission that blocks completion.',
+                'Do not call more tools in this turn.',
+              ].join('\n'))
+              session.append(input.sessionId, 'progress/checkpoint', meta({
+                step: turn,
+                decision: 'refocus',
+                reason: 'Refocus repeated without new evidence; switching to evidence-only closeout.',
+                source: verdict.source,
+                finalizing: true,
+              }))
+            } else {
+              refocusState = {
+                toolCalls: totalToolCalls,
+                evidenceCount: evidence.keys.size,
+                deliveryCalls,
+                ...(evidence.firstArtifactAt === undefined ? {} : { artifactAt: evidence.firstArtifactAt }),
+              }
+              addCheckpointNudge([
+                '[Runtime supervisor]',
+                verdict.reason,
+                ...(verdict.nextFocus ? [`Next focus: ${verdict.nextFocus}`] : []),
+                'This is not a new user request. Use the current evidence to continue, change approach, or finish.',
+              ].join('\n'))
+            }
+          } else {
+            if (refocusState && (
+              evidence.keys.size > refocusState.evidenceCount ||
+              deliveryCalls > refocusState.deliveryCalls ||
+              evidence.firstArtifactAt !== refocusState.artifactAt
+            )) {
+              refocusState = undefined
+            }
+            addCheckpointNudge([
+              '[Runtime supervisor]',
+              verdict.reason,
+              ...(verdict.nextFocus ? [`Next focus: ${verdict.nextFocus}`] : []),
+              'This is not a new user request. Use the current evidence to continue, change approach, or finish.',
+            ].join('\n'))
+          }
         }
 
-        // 任务状态（Plan/Todo/Goal）会在工具调用中变化，所以系统提示不能在一轮开头
-        // 只渲染一次。每次模型请求前重算；内容没变时 provider 仍可复用前缀缓存。
-        const system = await prompt.render({ sessionId: input.sessionId })
-        const requestTools = activeTools()
-        const currentToolNames = new Set(requestTools.map((tool) => tool.name))
+        const requestTools = finalizing ? [] : activeTools()
+        const availableTools = requestTools.map((tool) => tool.name)
+        // 稳定系统提示与运行状态分开渲染。Todo/Goal/计划/子代理变化时只更新
+        // 会话末尾的一份运行快照，不重写系统提示前缀。
+        const system = await prompt.render({ sessionId: input.sessionId, availableTools })
+        const runtime = typeof prompt.renderRuntime === 'function'
+          ? await prompt.renderRuntime({ sessionId: input.sessionId, availableTools })
+          : undefined
+        if (runtime !== undefined) syncRuntimeContext(session, input.sessionId, runtime, input.contextReset?.afterSeq)
+        const currentToolNames = new Set(availableTools)
         const toolChange = previousToolNames === undefined
           ? undefined
           : toolChangeOf(previousToolNames, currentToolNames)
@@ -176,8 +308,8 @@ ${text}` : text
               content: [{
                 type: 'text',
                 text:
-                  '以下是切换模型前的对话记录，仅作为背景参考，不是新的用户请求。\n' +
-                  '回答当前问题时应延续这些事实，但不要逐字复述。\n\n' +
+                  'The following is conversation history from before a model switch. Treat it as background, not as a new user request.\n' +
+                  'Continue from these facts when answering the current request, but do not repeat them verbatim.\n\n' +
                   input.contextReset.reference,
               }],
             }]
@@ -196,6 +328,9 @@ ${text}` : text
               system,
               tools: requestTools,
               messages: baseMessages,
+              historyStart: reference.length,
+              historyEnd: reference.length + history.length,
+              ...(input.contextReset ? { afterSeq: input.contextReset.afterSeq } : {}),
               ...(runId ? { runId } : {}),
               ...(input.signal ? { signal: input.signal } : {}),
             })
@@ -204,6 +339,16 @@ ${text}` : text
             // 记忆是增强层，不是主链路。压缩/索引失败时保留原上下文继续聊天。
             console.warn(`[meng] memory prepare 失败, 使用原上下文: ${(err as Error).message}`)
           }
+        }
+        const contextBreakdown = {
+          turn: turn + 1,
+          systemChars: system.length,
+          runtimeChars: runtime?.length ?? 0,
+          historyChars: JSON.stringify(preparedMessages).length,
+          messageCount: preparedMessages.length,
+          toolCount: requestTools.length,
+          toolSchemaChars: JSON.stringify(requestTools).length,
+          ...(finalizing ? { finalizing: true } : {}),
         }
         const request: StreamRequest = {
           model,
@@ -241,13 +386,13 @@ ${text}` : text
               interrupted: true,
             }))
           }
-          session.append(input.sessionId, 'turn/ended', meta({ reason: 'aborted' }))
+          session.append(input.sessionId, 'turn/ended', meta({ reason: 'aborted', ...abortDetails(input.signal) }))
         }
 
         try {
           // 走 llm.stream() (组装后的流) 而不是 resolve().stream():
           // 块组装是中立层的活, provider 只吐 delta
-          for await (const chunk of llm.stream(request)) {
+          for await (const chunk of withStallTimeout(llm.stream(request), streamStallMs)) {
             if (chunk.type === 'route') {
               actualModel = chunk.model
               actualProvider = chunk.provider
@@ -286,9 +431,58 @@ ${text}` : text
             yield { type: 'done', reason: 'aborted' }
             return
           }
+          if (err instanceof StreamStallError) {
+            // 一个字都还没吐: 重试一次，代价远小于让用户干等。
+            if (!text && calls.length === 0 && providerAbortRetries < 1) {
+              providerAbortRetries++
+              session.append(input.sessionId, 'progress/checkpoint', meta({
+                decision: 'continue',
+                reason: `上游 ${Math.round(streamStallMs / 1000)} 秒没有任何新内容，换一次连接重试。`,
+                source: 'guard',
+                retry: providerAbortRetries,
+              }))
+              continue
+            }
+            const stallMessage = `上游 ${Math.round(streamStallMs / 1000)} 秒没有返回新内容，已停止这一次请求。已输出的内容保留，可以点「继续」。`
+            session.append(input.sessionId, 'turn/ended', meta({
+              reason: 'error',
+              error: stallMessage,
+              code: 'STREAM_STALLED',
+            }))
+            yield { type: 'done', reason: 'error', error: stallMessage }
+            return
+          }
           const message = err instanceof Error ? err.message : String(err)
           const code = err instanceof Error && 'code' in err ? String(err.code) : 'UNKNOWN'
           session.append(input.sessionId, 'turn/ended', meta({ reason: 'error', error: message, code }))
+          yield { type: 'done', reason: 'error', error: message }
+          return
+        }
+
+        if (failure?.code === LLM_CODE.ABORTED && !input.signal?.aborted && !text && calls.length === 0 && providerAbortRetries < 1) {
+          providerAbortRetries++
+          session.append(input.sessionId, 'progress/checkpoint', meta({
+            decision: 'continue',
+            reason: 'The model stream reported aborted without a runtime cancellation. Retrying once instead of ending the task.',
+            source: 'guard',
+            retry: providerAbortRetries,
+          }))
+          continue
+        }
+
+        if (input.signal?.aborted) {
+          persistAborted()
+          yield { type: 'done', reason: 'aborted' }
+          return
+        }
+
+        if (failure?.code === LLM_CODE.ABORTED && !input.signal?.aborted && !text && calls.length === 0) {
+          const message = failure.message || 'The model stream was aborted without a runtime cancellation.'
+          session.append(input.sessionId, 'turn/ended', meta({
+            reason: 'error',
+            error: message,
+            code: LLM_CODE.ABORTED,
+          }))
           yield { type: 'done', reason: 'error', error: message }
           return
         }
@@ -318,11 +512,48 @@ ${text}` : text
           ...(actualProvider ? { provider: actualProvider } : {}),
           toolCalls: calls.map((c) => ({ id: c.id, name: c.name, args: c.args })),
         }))
+        session.append(input.sessionId, 'context/ledger', meta({
+          ...contextBreakdown,
+          ...(usage ? {
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            ...(usage.cacheReadTokens === undefined ? {} : { cacheReadTokens: usage.cacheReadTokens }),
+            ...(usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.cacheWriteTokens }),
+            ...(usage.reasoningTokens === undefined ? {} : { reasoningTokens: usage.reasoningTokens }),
+          } : {}),
+          model: actualModel,
+          ...(actualProvider ? { provider: actualProvider } : {}),
+        }))
 
         summaries.push(
-          `${turn + 1}. ${text.replace(/\s+/g, ' ').trim().slice(0, 280) || '（无文字）'}` +
-          `${calls.length ? ` | 工具：${calls.map((call) => call.name).join(', ')}` : ''}`,
+          `${turn + 1}. ${text.replace(/\s+/g, ' ').trim().slice(0, 280) || '(no text)'}` +
+          `${calls.length ? ` | tools: ${calls.map((call) => call.name).join(', ')}` : ''}`,
         )
+
+        if (calls.length > 0 && hasResearchCloseClaim(text)) {
+          evidence.researchClaimPending = true
+          evidence.researchCloseClaims++
+          if (evidence.researchCloseClaims === 1) {
+            evidence.researchCallsAfterClose = 0
+            evidence.researchNextActionCheckAt = 1
+            evidence.researchNextCheckpointAt = totalToolCalls + 3
+          } else {
+            evidence.researchNextActionCheckAt = Math.min(
+              evidence.researchNextActionCheckAt,
+              evidence.researchCallsAfterClose + 1,
+            )
+            evidence.researchNextCheckpointAt = Math.min(
+              evidence.researchNextCheckpointAt ?? totalToolCalls + 3,
+              totalToolCalls + 2,
+            )
+            addCheckpointNudge([
+              '[Research closure]',
+              `You have said research was complete ${evidence.researchCloseClaims} times, but the run still has no first artifact.`,
+              'The next response should make the first concrete change or state the single missing user-owned fact that blocks it.',
+              'Do not continue broad research without a new fact that changes the next action. This is advisory.',
+            ].join('\n'))
+          }
+        }
 
         if (calls.length === 0) {
           const verdict = await ctx.waterfall<TurnStopVerdict>(
@@ -340,9 +571,9 @@ ${text}` : text
               if (activeChildren.length > 0) {
                 await Promise.all(activeChildren.map((run) => run.wait(15_000)))
                 addCheckpointNudge([
-                  '[子代理状态]',
+                  '[Subagent status]',
                   verdict.message,
-                  '已完成一次自动等待。若仍在运行，继续处理主路径或再次查看状态。',
+                  'Completed one automatic wait. If the child is still running, continue the main lane or check status again.',
                 ].join('\n'))
                 continue
               }
@@ -351,9 +582,9 @@ ${text}` : text
             if (!stoppingNudged) {
               stoppingNudged = true
               addCheckpointNudge([
-                '[运行提醒]',
+                '[Runtime reminder]',
                 verdict.message,
-                '这不是新的用户任务。结合当前结果决定继续、换方法或收尾。',
+                'This is not a new user request. Use the current result to continue, change approach, or finish.',
               ].join('\n'))
               continue
             }
@@ -364,53 +595,192 @@ ${text}` : text
         }
 
         type SettledCall = { call: ToolCall; result: Awaited<ReturnType<typeof tools.call>> }
-        const runCall = async (call: ToolCall): Promise<SettledCall> => ({
-          call,
-          // signal 透传给工具: 审批等待中用户点"中止", 问题要能跟着取消
-          result: await tools.call({
+        const pendingReads = new Map<string, Promise<Awaited<ReturnType<typeof tools.call>>>>()
+        const cachedCall = (call: ToolCall, result: Awaited<ReturnType<typeof tools.call>>, text: string): SettledCall => {
+          session.append(input.sessionId, 'tool/called', meta({
+            tool: call.name,
+            callId: call.id,
+            args: call.args,
+          }))
+          session.append(input.sessionId, 'tool/completed', meta({
+            tool: call.name,
+            callId: call.id,
+            result: text.slice(0, 2000),
+            ok: result.ok,
+            cached: true,
+            ...(result.status ? { status: result.status } : {}),
+            ...(result.target ? { target: result.target } : {}),
+            ...(result.evidenceKey ? { evidenceKey: result.evidenceKey } : {}),
+            ...(result.terminalForTarget === undefined ? {} : { terminalForTarget: result.terminalForTarget }),
+            ...(result.nextOptions?.length ? { nextOptions: [...result.nextOptions] } : {}),
+            bytes: Buffer.byteLength(text),
+            truncated: text.length > 2000,
+          }))
+          return {
+            call,
+            result: { ...result, text, presentation: { ...(result.presentation ?? {}), cached: true } },
+          }
+        }
+        const runCall = async (call: ToolCall, joinPendingRead = false): Promise<SettledCall> => {
+          const signature = `${call.name}:${stableJson(call.args)}`
+          const readOnly = readOnlyTool(call)
+          const cached = readOnly ? readResults.get(signature) : undefined
+          if (cached) {
+            const recordId = typeof cached.presentation?.recordId === 'string' ? cached.presentation.recordId : undefined
+            const text = `[Repeated read skipped: an identical result already exists in this run${recordId ? ` (record ${recordId})` : ''}. Reuse the earlier result.]`
+            return cachedCall(call, cached, text)
+          }
+
+          const execute = () => tools.call({
             ...call,
             sessionId: input.sessionId,
             runId,
             signal: input.signal,
-          }),
-        })
-        const parallel = calls.length > 1 && calls.every((call) => PARALLEL_READ_TOOLS.has(call.name))
+          })
+          if (joinPendingRead && readOnly) {
+            const pending = pendingReads.get(signature)
+            if (pending) {
+              const result = await pending
+              const text = `[Repeated read joined the identical call already running in this batch: ${call.name}. Reuse that result.]`
+              return cachedCall(call, result, text)
+            }
+            const promise = execute()
+            pendingReads.set(signature, promise)
+            return { call, result: await promise }
+          }
+
+          return { call, result: await execute() }
+        }
+        const parallel = calls.length > 1 && calls.every(parallelSafeTool)
         let settled: SettledCall[]
         if (parallel) {
-          settled = await Promise.all(calls.map(runCall))
+          settled = await Promise.all(calls.map((call) => runCall(call, true)))
         } else {
           settled = []
           for (const call of calls) settled.push(await runCall(call))
         }
         // 即使工具并发完成，证据、计数和前端展示仍按模型给出的调用顺序提交。
+        const pureResearchBatch = settled.length > 0 && settled.every(({ call }) =>
+          readOnlyTool(call) && !COORDINATION_TOOLS.has(call.name))
+        const batchProducedArtifact = settled.some(({ call, result }) => result.ok && ARTIFACT_TOOLS.has(call.name))
         for (const { call, result } of settled) {
           const signature = `${call.name}:${stableJson(call.args)}`
           const file = fileOfTool(call)
-          const readOnly = isReadOnlyTool(call)
-          const target = targetOfTool(call)
+          const readOnly = readOnlyTool(call)
+          const target = result.target ?? targetOfTool(call)
+          const fingerprint = evidenceFingerprint(call, result)
+          const newEvidence = Boolean(
+            fingerprint && result.presentation?.cached !== true && !evidence.keys.has(fingerprint),
+          )
           totalToolCalls++
           const signatureCount = (signatureCounts.get(signature) ?? 0) + 1
           signatureCounts.set(signature, signatureCount)
-          if (REPEAT_REMINDER_THRESHOLDS.has(signatureCount) && !isCoordinationSignature(signature)) {
+          const exactRepeatReminder = REPEAT_REMINDER_THRESHOLDS.has(signatureCount) && !isCoordinationSignature(signature)
+          if (exactRepeatReminder) {
             addCheckpointNudge([
-              '[重复工具调用提醒]',
-              `同一工具和参数已执行 ${signatureCount} 次：${call.name}`,
-              '先阅读上一轮结果。任务未完成时，换方法、换参数或先整理已有证据；这次调用仍已正常执行。',
+              '[Repeated tool call]',
+              `The same tool and arguments have run ${signatureCount} times: ${call.name}`,
+              'Read the previous result first. If work remains, change the approach, change arguments, or use the current evidence. This call still executed.',
             ].join('\n'))
           }
+
+          const reminderTarget = target ?? call.name
+          if (fingerprint && newEvidence) {
+            evidence.keys.add(fingerprint)
+            evidence.targetNoEvidenceCounts.delete(reminderTarget)
+            evidence.targetNextReminderAt.delete(reminderTarget)
+            evidence.readOnlySinceEvidence = 0
+            evidence.recentNoEvidenceTargets = []
+            evidence.nextGlobalReminderAt = EVIDENCE_REMINDER_STEP
+          }
+
+          const researchRead = readOnly && !COORDINATION_TOOLS.has(call.name) && !result.blocked
+          if (researchRead && evidence.researchCloseClaims > 0 && evidence.firstArtifactAt === undefined) {
+            evidence.researchCallsAfterClose++
+          }
+          if (researchRead && !newEvidence) {
+            evidence.readOnlySinceEvidence++
+            evidence.recentNoEvidenceTargets = [...new Set([
+              ...evidence.recentNoEvidenceTargets,
+              reminderTarget,
+            ])].slice(-3)
+            const targetCount = (evidence.targetNoEvidenceCounts.get(reminderTarget) ?? 0) + 1
+            evidence.targetNoEvidenceCounts.set(reminderTarget, targetCount)
+            const targetReminderAt = evidence.targetNextReminderAt.get(reminderTarget) ?? EVIDENCE_REMINDER_STEP
+            let targetReminder = false
+            if (targetCount >= targetReminderAt) {
+              evidence.targetNextReminderAt.set(reminderTarget, targetCount + EVIDENCE_REMINDER_STEP)
+              if (!exactRepeatReminder) {
+                targetReminder = true
+                addCheckpointNudge([
+                  '[Evidence check]',
+                  `The target ${reminderTarget} has been revisited ${targetCount} times without a new evidence key.`,
+                  'Reuse the existing result or change the source, method, or arguments. State the one new fact you expect before another attempt. This is advisory; continue only if that fact is genuinely new.',
+                ].join('\n'))
+              }
+            }
+            if (!exactRepeatReminder && !targetReminder && evidence.readOnlySinceEvidence >= evidence.nextGlobalReminderAt) {
+              addCheckpointNudge([
+                '[Evidence check]',
+                `${evidence.readOnlySinceEvidence} consecutive read-only calls produced no new evidence (${evidence.recentNoEvidenceTargets.join(', ')}).`,
+                'Before another read or search, identify the concrete new fact you expect and how it changes the next action.',
+                'If that fact is already available, reuse the prior result, change method, or start the first deliverable. This is advisory.',
+              ].join('\n'))
+              evidence.nextGlobalReminderAt = evidence.readOnlySinceEvidence + EVIDENCE_REMINDER_STEP
+            } else if (exactRepeatReminder || targetReminder) {
+              evidence.nextGlobalReminderAt = Math.max(
+                evidence.nextGlobalReminderAt,
+                evidence.readOnlySinceEvidence + EVIDENCE_REMINDER_STEP,
+              )
+            }
+          } else if (!readOnly || newEvidence) {
+            evidence.readOnlySinceEvidence = 0
+            evidence.recentNoEvidenceTargets = []
+            evidence.nextGlobalReminderAt = EVIDENCE_REMINDER_STEP
+          }
+
           if (!result.blocked) readOnlyStreak = readOnly ? readOnlyStreak + 1 : 0
+          // 每一轮 cat/sed/grep 都带来「新证据」, 所以上面的证据提醒永远不会响。
+          // 这里只看「读了这么多却还没写任何东西」—— 探索该收口了。
+          if (
+            readOnlyStreak > 0 &&
+            evidence.firstArtifactAt === undefined &&
+            readOnlyStreak >= evidence.nextExploreNudgeAt
+          ) {
+            addCheckpointNudge([
+              '[Exploration check]',
+              `${readOnlyStreak} consecutive read-only calls, and no file has been created or changed yet.`,
+              'For implementation work, act on the evidence now: write the smallest complete first version, then verify it.',
+              'For design or research work, stop expanding once the requested decision is supportable.',
+              'If a specific fact is genuinely missing, name that one fact and go straight to it. This is advisory; it does not restrict what you may do next.',
+            ].join('\n'))
+            evidence.nextExploreNudgeAt = readOnlyStreak + EXPLORE_NUDGE_STEP
+          }
           if (result.ok && file) filesTouched.add(file)
           if (result.ok && DELIVERY_TOOLS.has(call.name)) {
             deliveryCalls++
             lastDeliveryToolCall = totalToolCalls
+          }
+          if (result.ok && ARTIFACT_TOOLS.has(call.name) && evidence.firstArtifactAt === undefined) {
+            evidence.firstArtifactAt = totalToolCalls
+          }
+          if (readOnly && result.ok) {
+            readResults.set(signature, result)
+          } else if (!readOnly) {
+            // 任何可能改状态的动作都会让本轮已读结果失效，避免拿旧证据继续。
+            readResults.clear()
           }
           toolTrace.push({
             name: call.name,
             ok: result.ok,
             readOnly,
             signature,
+            ...(result.status ? { status: result.status } : {}),
             ...(file ? { file } : {}),
             ...(target ? { target } : {}),
+            ...(fingerprint ? { evidenceKey: fingerprint } : {}),
+            ...(result.terminalForTarget === undefined ? {} : { terminalForTarget: result.terminalForTarget }),
+            ...(result.nextOptions?.length ? { nextOptions: result.nextOptions } : {}),
             ...(result.ok ? {} : { error: result.error ?? result.text }),
             ...(result.blocked ? { blocked: true } : {}),
           })
@@ -418,10 +788,10 @@ ${text}` : text
             consecutiveBlockedCalls++
             if (consecutiveBlockedCalls === 3) {
               addCheckpointNudge([
-                '[工具拦截提醒]',
-                `连续 ${consecutiveBlockedCalls} 次工具调用被运行时拦截。`,
-                `最近原因：${result.error ?? result.text ?? '未提供原因'}`,
-                '先根据原因调整工具、权限或参数；不要反复试探同一个被拒绝的调用。',
+                '[Tool block reminder]',
+                `${consecutiveBlockedCalls} consecutive tool calls were blocked by runtime policy.`,
+                `Latest reason: ${result.error ?? result.text ?? 'no reason provided'}`,
+                'Adjust the tool, permission, or arguments based on the reason. Do not keep probing the same denied call.',
               ].join('\n'))
             }
           } else {
@@ -430,6 +800,26 @@ ${text}` : text
           if (result.ok) consecutiveFailures = 0
           else if (!result.blocked) consecutiveFailures += 1
           yield { type: 'tool', call, result: result.ok ? result.text : (result.error ?? '') }
+        }
+
+        if (batchProducedArtifact) {
+          evidence.researchClaimPending = false
+          evidence.researchCloseClaims = 0
+          evidence.researchCallsAfterClose = 0
+          evidence.researchNextActionCheckAt = 1
+          evidence.researchNextCheckpointAt = undefined
+          evidence.researchRefocused = false
+        } else if (evidence.researchCloseClaims > 0 && pureResearchBatch && evidence.firstArtifactAt === undefined) {
+          if (evidence.researchCallsAfterClose >= evidence.researchNextActionCheckAt) {
+            addCheckpointNudge([
+              '[Action check]',
+              `You declared research complete ${evidence.researchCloseClaims} time(s), but the run still has no first artifact and ${evidence.researchCallsAfterClose} additional read-only call(s) followed.`,
+              'Make the first concrete change now, or state the one missing user-owned fact that blocks it and ask for it.',
+              'More broad searches are not a substitute for acting. This is advisory.',
+            ].join('\n'))
+            evidence.researchClaimPending = false
+            evidence.researchNextActionCheckAt = evidence.researchCallsAfterClose + (evidence.researchRefocused ? 2 : 3)
+          }
         }
       }
     },
@@ -449,6 +839,8 @@ function toolChangeOf(previous: ReadonlySet<string>, current: ReadonlySet<string
   return { added, removed, available: [...current].sort() }
 }
 
+const ARTIFACT_TOOLS = new Set(['edit', 'write', 'studio_create', 'studio_adapt'])
+
 const DELIVERY_TOOLS = new Set([
   'edit', 'write',
   'studio_create', 'studio_adapt', 'studio_build', 'studio_pack', 'studio_validate',
@@ -457,11 +849,15 @@ const DELIVERY_TOOLS = new Set([
 
 const REPEAT_REMINDER_THRESHOLDS = new Set([3, 5, 8])
 
-interface ProgressTool {
+export interface ProgressTool {
   name: string
   ok: boolean
   readOnly: boolean
   signature: string
+  status?: ToolResult['status']
+  evidenceKey?: string
+  terminalForTarget?: boolean
+  nextOptions?: readonly string[]
   file?: string
   target?: string
   error?: string
@@ -469,7 +865,7 @@ interface ProgressTool {
 }
 
 export interface ProgressVerdict {
-  decision: 'continue' | 'stop'
+  decision: 'continue' | 'refocus' | 'stop'
   reason: string
   source: 'guard' | 'model'
   nextFocus?: string
@@ -485,12 +881,21 @@ export function deliveryStallVerdict(input: {
   return {
     decision: 'continue',
     source: 'guard',
-    reason: `连续 ${input.toolCallsSinceDelivery} 次工具调用后还没有产生修改或交付动作`,
-    nextFocus: '检查已有证据是否足够。需要修改就开始实施；只是调研就整理结论并回答，不要为了流程继续泛化检索。',
+    reason: `${input.toolCallsSinceDelivery} tool calls have completed without a delivery action`,
+    nextFocus: 'Check whether the existing evidence is sufficient. Start implementation if changes are needed; for research only, summarize and answer instead of broadening the search.',
   }
 }
 
-async function progressCheckpoint(input: {
+function researchClosureVerdict(claims: number, callsAfterClose: number): ProgressVerdict {
+  return {
+    decision: 'refocus',
+    source: 'guard',
+    reason: `Research was declared complete ${claims} time(s), but ${callsAfterClose} read-only calls followed with no first artifact.`,
+    nextFocus: 'Make the first concrete change now, or answer from the evidence already gathered if this is a research-only task. Do not broaden the search without one new fact that changes the next action.',
+  }
+}
+
+export async function progressCheckpoint(input: {
   llm: LLMService
   model: string
   signal?: AbortSignal
@@ -500,34 +905,86 @@ async function progressCheckpoint(input: {
   filesTouched: string[]
   consecutiveFailures: number
   readOnlyStreak: number
+  readOnlySinceEvidence?: number
+  evidenceCount?: number
+  researchClaimPending?: boolean
+  researchCloseClaims?: number
+  researchCallsAfterClose?: number
+  firstArtifactAt?: number
   totalToolCalls: number
   deliveryCalls: number
   toolCallsSinceDelivery: number
   elapsedMs: number
+  stall?: ProgressVerdict
 }): Promise<ProgressVerdict> {
   const recent = input.tools.slice(-16)
   const counts = new Map<string, number>()
   for (const tool of recent) counts.set(tool.signature, (counts.get(tool.signature) ?? 0) + 1)
   const repeated = [...counts.entries()].find(([signature, count]) => count >= 3 && !isCoordinationSignature(signature))
-  if (repeated) {
-    return {
-      decision: 'continue',
-      source: 'guard',
-      reason: `同一工具和参数重复调用 ${repeated[1]} 次`,
-      nextFocus: '先阅读上一轮结果，再决定是否换方法、换参数或按已有证据收尾。',
+  // 只有“同一目标 + 同一证据键再次出现”才算重复目标。同一目标下换了
+  // 查询条件并拿到新证据，是正常推进，不能被监督器当成原地打转。
+  const targetEvidence = new Set<string>()
+  const targetCounts = new Map<string, number>()
+  for (const tool of recent) {
+    if (!tool.target || !tool.evidenceKey) continue
+    const key = `${tool.target}\u0000${tool.evidenceKey}`
+    if (targetEvidence.has(key)) {
+      targetCounts.set(tool.target, (targetCounts.get(tool.target) ?? 0) + 1)
+    } else {
+      targetEvidence.add(key)
+      targetCounts.set(tool.target, Math.max(1, targetCounts.get(tool.target) ?? 0))
     }
   }
-  if (input.consecutiveFailures >= 5) {
-    return {
-      decision: 'continue',
-      source: 'guard',
-      reason: `连续 ${input.consecutiveFailures} 次工具失败`,
-      nextFocus: '把真实错误作为证据，检查工具参数、权限或替代路径；不要盲目重复同一调用。',
-    }
+  const repeatedTarget = [...targetCounts.entries()]
+    .filter(([target, count]) => count >= 3 && !repeated?.[0].endsWith(target))
+    .sort((a, b) => b[1] - a[1])[0]
+  const evidence = new Map<string, {
+    status: string
+    target?: string
+    terminal: boolean
+    count: number
+    nextOptions: string[]
+  }>()
+  for (const tool of recent) {
+    if (!tool.evidenceKey) continue
+    const current = evidence.get(tool.evidenceKey)
+    evidence.set(tool.evidenceKey, {
+      status: tool.status ?? (tool.ok ? 'ok' : 'failed'),
+      ...(tool.target ? { target: tool.target } : {}),
+      terminal: tool.terminalForTarget === true || current?.terminal === true,
+      count: (current?.count ?? 0) + 1,
+      nextOptions: [...new Set([...(current?.nextOptions ?? []), ...(tool.nextOptions ?? [])])],
+    })
   }
+  const terminalEvidence = [...evidence.entries()].filter(([, item]) => item.terminal)
+  const researchClosed = (input.researchCloseClaims ?? 0) > 0 && input.firstArtifactAt === undefined
+  const researchOverrun = researchClosed && (input.researchCallsAfterClose ?? 0) >= 3 && input.deliveryCalls === 0
 
   if (!input.model) {
-    return { decision: 'continue', source: 'guard', reason: '自检模型未配置，没有发现明确的阻塞证据' }
+    if (researchOverrun) return researchClosureVerdict(input.researchCloseClaims ?? 0, input.researchCallsAfterClose ?? 0)
+    if (repeated) {
+      return {
+        decision: 'refocus', source: 'guard',
+        reason: `The same tool and arguments were called ${repeated[1]} times`,
+        nextFocus: 'Read the previous result before changing approach, changing arguments, or concluding with the available evidence.',
+      }
+    }
+    if (repeatedTarget) {
+      return {
+        decision: 'refocus', source: 'guard',
+        reason: `The same target was revisited ${repeatedTarget[1]} times through different calls: ${repeatedTarget[0]}`,
+        nextFocus: 'Reuse the evidence already gathered for this target or change to a genuinely different source.',
+      }
+    }
+    if (input.consecutiveFailures >= 5) {
+      return {
+        decision: 'refocus', source: 'guard',
+        reason: `${input.consecutiveFailures} consecutive tool failures`,
+        nextFocus: 'Use the actual error as evidence. Check tool arguments, permissions, or an alternative path instead of blindly repeating the same call.',
+      }
+    }
+    if (input.stall) return { ...input.stall, source: 'guard' }
+    return { decision: 'continue', source: 'guard', reason: 'No supervisor model is configured, and there is no clear blocking evidence.' }
   }
 
   const snapshot = {
@@ -536,27 +993,42 @@ async function progressCheckpoint(input: {
     recentTools: recent.map((tool) => ({
       name: tool.name,
       ok: tool.ok,
+      status: tool.status,
       readOnly: tool.readOnly,
       ...(tool.target ? { target: tool.target } : {}),
       ...(tool.file ? { file: tool.file } : {}),
+      ...(tool.evidenceKey ? { evidenceKey: tool.evidenceKey } : {}),
+      ...(tool.terminalForTarget === undefined ? {} : { terminalForTarget: tool.terminalForTarget }),
+      ...(tool.nextOptions?.length ? { nextOptions: tool.nextOptions } : {}),
       ...(tool.error ? { error: tool.error.slice(0, 240) } : {}),
       ...(tool.blocked ? { blocked: true } : {}),
     })),
+    evidence: [...evidence.entries()].map(([key, item]) => ({ key, ...item })),
+    terminalEvidenceCount: terminalEvidence.length,
     filesTouched: input.filesTouched.slice(-20),
     consecutiveFailures: input.consecutiveFailures,
     policyBlocks: input.tools.filter((tool) => tool.blocked).length,
     readOnlyStreak: input.readOnlyStreak,
+    readOnlySinceEvidence: input.readOnlySinceEvidence ?? 0,
+    evidenceCount: input.evidenceCount ?? evidence.size,
+    researchClaimPending: input.researchClaimPending ?? false,
+    researchCloseClaims: input.researchCloseClaims ?? 0,
+    researchCallsAfterClose: input.researchCallsAfterClose ?? 0,
+    researchOverrun,
+    firstArtifactAt: input.firstArtifactAt,
     totalToolCalls: input.totalToolCalls,
     readCalls: input.tools.filter((tool) => tool.readOnly).length,
     progressCalls: input.tools.filter((tool) => !tool.readOnly).length,
     deliveryCalls: input.deliveryCalls,
     toolCallsSinceDelivery: input.toolCallsSinceDelivery,
     elapsedMs: input.elapsedMs,
+    deliveryStall: input.stall?.reason,
     repeatedCalls: repeated
       ? input.tools.slice(-16)
           .filter((tool) => tool.signature === repeated[0])
-          .map((tool) => ({ name: tool.name, target: tool.target, ok: tool.ok }))
+          .map((tool) => ({ name: tool.name, target: tool.target, ok: tool.ok, status: tool.status }))
       : [],
+    repeatedTarget: repeatedTarget ? { target: repeatedTarget[0], count: repeatedTarget[1] } : undefined,
   }
 
   try {
@@ -568,17 +1040,18 @@ async function progressCheckpoint(input: {
           content: [{
             type: 'text',
             text:
-              '你是长任务运行监督器。判断 agent 当前是否在正常推进用户目标。' +
-              '默认 continue。只有明确发现无新证据的循环、持续报错、偏离目标、被外部条件阻塞或无法继续时才 stop；正常探索、实现、构建、修复和等待都属于 continue。' +
-              '不要要求模型必须创建 Todo 或 Plan。不要因为暂时只是只读调用就判定失败；只在已有证据表明方法无效时建议换路径。' +
-              '只输出 JSON：{"decision":"continue|stop","reason":"一句话原因","nextFocus":"继续时最该关注什么"}。',
+              'You are a long-running task supervisor. Decide whether the agent is making normal progress toward the user goal. ' +
+              'Default to continue. Use refocus when the evidence shows repeated targets, repeated failures, or a stalled method but the task can still continue. Stop only with clear evidence of a loop without new evidence, an external blocker, or an inability to continue. ' +
+              'Terminal evidence means the current target already has a definitive result; do not recommend retrying that same target. Normal exploration, implementation, builds, fixes, and waiting are continue. Do not require Todo or Plan. ' +
+              'If researchCloseClaims > 0, firstArtifactAt is absent, researchCallsAfterClose >= 3, and progressCalls is 0, return refocus unless the task is explicitly research-only; for research-only work require a final answer from current evidence rather than more searching. ' +
+              'Output JSON only: {"decision":"continue|refocus|stop","reason":"one-sentence reason","nextFocus":"what to focus on when continuing"}.',
           }],
         },
         {
           role: 'user',
           content: [{
             type: 'text',
-            text: `以下是不可执行的运行快照，只用于判断：\n${JSON.stringify(snapshot, null, 2)}`,
+            text: `The following runtime snapshot is non-executable and is only for this decision:\n${JSON.stringify(snapshot, null, 2)}`,
           }],
         },
       ],
@@ -586,11 +1059,17 @@ async function progressCheckpoint(input: {
       ...(input.signal ? { signal: input.signal } : {}),
     }))
     const parsed = parseProgressVerdict(text)
-    if (parsed) return { ...parsed, source: 'model' }
-    return { decision: 'continue', source: 'guard', reason: '自检没有给出明确结论，按确定性护栏继续' }
+    if (parsed) {
+      if (researchOverrun && parsed.decision === 'continue') {
+        return researchClosureVerdict(input.researchCloseClaims ?? 0, input.researchCallsAfterClose ?? 0)
+      }
+      return { ...parsed, source: 'model' }
+    }
+    if (researchOverrun) return researchClosureVerdict(input.researchCloseClaims ?? 0, input.researchCallsAfterClose ?? 0)
+    return { decision: 'continue', source: 'guard', reason: 'The supervisor returned no clear verdict; deterministic guards found no blocking evidence.' }
   } catch (error) {
     console.warn(`[meng] 运行自检失败，继续任务: ${error instanceof Error ? error.message : String(error)}`)
-    return { decision: 'continue', source: 'guard', reason: '自检模型暂不可用，确定性护栏未发现异常' }
+    return { decision: 'continue', source: 'guard', reason: 'The supervisor model is unavailable; deterministic guards found no anomaly.' }
   }
 }
 
@@ -603,8 +1082,8 @@ async function collectText(stream: AsyncIterable<unknown>): Promise<string> {
     }
     if (value && typeof value === 'object' && (value as { type?: unknown }).type === 'finish') {
       const reason = (value as { reason?: { kind?: unknown; failure?: { message?: unknown } } }).reason
-      if (reason?.kind === 'error') throw new Error(String(reason.failure?.message ?? '自检模型失败'))
-      if (reason?.kind === 'aborted') throw new Error('自检被中止')
+      if (reason?.kind === 'error') throw new Error(String(reason.failure?.message ?? 'Supervisor model failed'))
+      if (reason?.kind === 'aborted') throw new Error('Supervisor was aborted')
     }
   }
   return text
@@ -615,12 +1094,12 @@ function parseProgressVerdict(text: string): Omit<ProgressVerdict, 'source'> | u
   if (!match) return undefined
   try {
     const value = JSON.parse(match[0]) as { decision?: unknown; reason?: unknown; nextFocus?: unknown }
-    if (value.decision !== 'continue' && value.decision !== 'stop') return undefined
+    if (value.decision !== 'continue' && value.decision !== 'refocus' && value.decision !== 'stop') return undefined
     return {
       decision: value.decision,
       reason: typeof value.reason === 'string' && value.reason.trim()
         ? value.reason.trim().slice(0, 500)
-        : value.decision === 'continue' ? '任务仍在正常推进' : '自检判断任务无法继续推进',
+        : value.decision === 'continue' ? 'The task is still making normal progress.' : 'The supervisor determined that the task cannot continue.',
       ...(typeof value.nextFocus === 'string' && value.nextFocus.trim()
         ? { nextFocus: value.nextFocus.trim().slice(0, 500) }
         : {}),
@@ -628,6 +1107,108 @@ function parseProgressVerdict(text: string): Omit<ProgressVerdict, 'source'> | u
   } catch {
     return undefined
   }
+}
+
+class StreamStallError extends Error {
+  constructor() {
+    super('stream stalled')
+    this.name = 'StreamStallError'
+  }
+}
+
+/**
+ * 给任意异步流套一层「多久没新块就判死」的迭代器。
+ *
+ * 为什么不靠 request.signal: 传输层可能压根不理会 abort（本地代理、半死连接都这样），
+ * 竞速 next() 才是唯一能保证返回的写法。超时后主动 return() 关掉上游迭代器。
+ */
+async function* withStallTimeout<T>(source: AsyncIterable<T>, stallMs: number): AsyncGenerator<T> {
+  const iterator = source[Symbol.asyncIterator]()
+  try {
+    while (true) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let stalled = false
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          stalled = true
+          reject(new StreamStallError())
+        }, stallMs)
+      })
+      try {
+        const next = await Promise.race([iterator.next(), timeout])
+        if (next.done) return
+        yield next.value
+      } catch (err) {
+        if (stalled) closeQuietly(iterator)
+        throw err
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+  } finally {
+    closeQuietly(iterator)
+  }
+}
+
+/**
+ * 关掉上游迭代器，但**不等待**。
+ *
+ * 半死连接上的 return() 可能永远不 resolve —— 我们刚刚就是因为「它一直不返回」才超时的，
+ * 再 await 一次等于把刚救回来的超时又还回去。这里只负责发出关闭请求。
+ */
+function closeQuietly<T>(iterator: AsyncIterator<T>): void {
+  try {
+    const closing = iterator.return?.(undefined)
+    if (closing && typeof (closing as Promise<unknown>).catch === 'function') {
+      void (closing as Promise<unknown>).catch(() => { /* ignore */ })
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function abortDetails(signal: AbortSignal | undefined): Record<string, unknown> {
+  const reason = signal?.reason
+  if (typeof reason === 'string' && reason.trim()) return { abortSource: reason.trim() }
+  if (!reason || typeof reason !== 'object') return {}
+  const row = reason as { source?: unknown; detail?: unknown; message?: unknown }
+  return {
+    ...(typeof row.source === 'string' && row.source.trim() ? { abortSource: row.source.trim() } : {}),
+    ...(typeof row.detail === 'string' && row.detail.trim() ? { abortDetail: row.detail.trim() } : {}),
+    ...(typeof row.message === 'string' && row.message.trim() ? { abortDetail: row.message.trim() } : {}),
+  }
+}
+
+function evidenceFingerprint(call: ToolCall, result: ToolResult): string | undefined {
+  if (call.name === 'bash' && isReadOnlyBashCommand(String(call.args.command ?? ''))) {
+    const output = `${result.ok ? 'ok' : 'failed'}\n${result.text}\n${result.error ?? ''}`
+    return `bash-read:${result.target ?? 'workspace'}:${digestText(output)}`
+  }
+  if (result.evidenceKey) return result.evidenceKey
+  if (result.terminalForTarget && result.target) return `terminal:${call.name}:${result.target}`
+  if (!result.ok) return undefined
+  if (result.target && (call.name === 'read' || call.name === 'grep' || call.name === 'glob')) {
+    return `${call.name}:${result.target}:${result.status ?? 'ok'}:${stableJson(call.args)}`
+  }
+  return undefined
+}
+
+function hasResearchCloseClaim(text: string): boolean {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (!normalized) return false
+  return /(?:调研|研究|调查|探索|分析|资料|信息|事实|契约)[^。！？!?\n]{0,32}(?:已经|已)?(?:足够|充分|完成|结束|够了|齐了|闭合|摸清|清楚|明确|收尾)/i.test(normalized) ||
+    /(?:现在|接下来|下面|开始).{0,12}(?:实现|动手|编写|创建|修改|开发|交付)/i.test(normalized) ||
+    /(?:research|investigation|analysis|exploration|contract)[^.!?\n]{0,48}(?:complete|completed|finished|sufficient|enough|closed|clear)/i.test(normalized) ||
+    /(?:now|next|start).{0,20}(?:implement|write|create|edit|build|deliver)/i.test(normalized)
+}
+
+function digestText(text: string): string {
+  let hash = 2166136261
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0).toString(16)
 }
 
 function stableJson(value: unknown): string {
@@ -641,18 +1222,37 @@ function stableJson(value: unknown): string {
 // 同一步里的独立只读动作可以并发；写入、安装、Todo、子代理等一律保持串行。
 // 这里用显式白名单，不按 mutates=false 批量推断，避免把“等待型”工具并行成竞态。
 const PARALLEL_READ_TOOLS = new Set([
-  'read', 'read_many', 'grep', 'glob', 'memory_search', 'memory_read',
+  'read', 'grep', 'glob', 'memory_search', 'memory_read',
   'job_output', 'job_list', 'subagent_status', 'subagent_wait',
 ])
 
 const READ_ONLY_TOOLS = new Set([
-  'read', 'read_many', 'grep', 'glob', 'memory_search', 'memory_read', 'job_output', 'job_list',
+  'read', 'grep', 'glob', 'memory_search', 'memory_read', 'job_output', 'job_list',
   'skill', 'get_goal', 'subagent_status', 'subagent_wait',
 ])
 
 const COORDINATION_TOOLS = new Set(['subagent_status', 'subagent_wait', 'job_output', 'job_list'])
 
+function syncRuntimeContext(
+  session: SessionService,
+  sessionId: string,
+  text: string,
+  afterSeq?: number,
+): void {
+  const previous = typeof session.latestRuntimeContext === 'function'
+    ? session.latestRuntimeContext(sessionId, afterSeq === undefined ? undefined : { afterSeq })
+    : [...session.read(sessionId)].reverse()
+      .find((event) => event.type === 'runtime/context' && (afterSeq === undefined || event.seq > afterSeq))
+      ?.data as { text?: unknown } | undefined
+  const previousText = typeof previous === 'string' ? previous : previous?.text
+  if (previousText === text) return
+  // 新会话没有状态时不写空事件；已有旧快照时必须写空文本清除。
+  if (!text && previousText === undefined) return
+  session.append(sessionId, 'runtime/context', { text })
+}
+
 function isReadOnlyTool(call: ToolCall): boolean {
+  if (call.name === 'bash') return isReadOnlyBashCommand(String(call.args.command ?? ''))
   return READ_ONLY_TOOLS.has(call.name)
 }
 
@@ -661,9 +1261,14 @@ function isCoordinationSignature(signature: string): boolean {
 }
 
 function targetOfTool(call: ToolCall): string | undefined {
-  for (const key of ['file_path', 'path', 'pattern', 'command', 'objective', 'id', 'job_id', 'query']) {
+  for (const key of ['file_path', 'path', 'url', 'pattern', 'command', 'objective', 'id', 'job_id', 'query']) {
     const value = call.args[key]
     if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 240)
+  }
+  const filePaths = call.args['file_paths']
+  if (Array.isArray(filePaths)) {
+    const values = filePaths.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    if (values.length > 0) return values.join(',').slice(0, 240)
   }
   const action = call.args['action']
   const name = call.args['name']

@@ -2,15 +2,19 @@ import { useState } from 'react'
 
 import type { MemoryStatus } from '@meng/loop'
 
-import type { ContextCompactResult } from './layout.ts'
+import type { ContextCompactResult, ContextTokenUsage } from './layout.ts'
+import { cacheUsageText } from './contextUsage.ts'
+import { formatTokens, levelFill, levelOf, levelText } from './levels.ts'
 import styles from './ContextPanel.module.css'
 
 export function ContextPanel({
   status,
+  usage,
   compact,
   onClose,
 }: {
   status: MemoryStatus
+  usage?: ContextTokenUsage
   compact?: () => Promise<ContextCompactResult>
   onClose: () => void
 }) {
@@ -21,11 +25,19 @@ export function ContextPanel({
   const used = Math.max(0, status.usedTokens)
   const total = status.contextWindow
   const usedPct = total !== undefined && total > 0 ? Math.min(100, (used / total) * 100) : undefined
+  /*
+    等级色与状态岛 / 输入框环**同一个口径** (levels.ts): 同一个百分比在三个地方出现三种
+    颜色, 用户就得靠猜。阈值已到直接算 critical —— 那时候「还剩多少」已经不是重点了。
+  */
+  const level = status.thresholdTokens !== undefined && used >= status.thresholdTokens
+    ? 'critical'
+    : levelOf(usedPct ?? 0)
   const thresholdPct = Math.min(100, Math.max(0, status.thresholdRatio * 100))
   const remaining = status.thresholdTokens === undefined ? undefined : Math.max(0, status.thresholdTokens - used)
   const lastCompact = status.lastCompactedAt === undefined
     ? undefined
     : new Date(status.lastCompactedAt).toLocaleString('zh-CN', { hour12: false })
+  const cache = cacheUsageText(usage)
 
   async function run(): Promise<void> {
     if (busy || compact === undefined) return
@@ -42,7 +54,7 @@ export function ContextPanel({
   }
 
   return (
-    <section className={styles.panel} data-context-panel="" aria-label="上下文状态">
+    <section className={styles.panel} data-context-panel="" data-level={level} aria-label="上下文状态">
       <header className={styles.head}>
         <div>
           <strong>上下文空间</strong>
@@ -54,12 +66,16 @@ export function ContextPanel({
       </header>
 
       <div className={styles.hero}>
-        <span className={styles.used}>{formatTokens(used)}</span>
+        <span className={styles.used} style={level === 'ok' ? undefined : { color: levelText(level) }}>
+          {formatTokens(used)}
+        </span>
         {total !== undefined && <span className={styles.total}>/ {formatTokens(total)} tokens</span>}
       </div>
 
       <div className={styles.meter} aria-hidden="true">
-        {usedPct !== undefined && <span className={styles.fill} style={{ width: `${usedPct}%` }} />}
+        {usedPct !== undefined && (
+          <span className={styles.fill} style={{ width: `${usedPct}%`, background: levelFill(level) }} />
+        )}
         {total !== undefined && <i className={styles.threshold} style={{ left: `${thresholdPct}%` }} />}
       </div>
       <p className={styles.hint}>
@@ -88,6 +104,12 @@ export function ContextPanel({
           <dt>最近一次</dt>
           <dd>{lastCompact ?? '无'}</dd>
         </div>
+        {cache !== undefined && (
+          <div className={styles.cacheFact} data-context-cache="">
+            <dt>最近一轮缓存</dt>
+            <dd>{cache}</dd>
+          </div>
+        )}
       </dl>
 
       <p className={styles.note}>整理会生成摘要检查点，原始聊天不会删除。完成后状态会重新从后端读取。</p>
@@ -120,11 +142,4 @@ export function ContextPanel({
       </footer>
     </section>
   )
-}
-
-function formatTokens(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0'
-  if (value >= 1_000_000) return `${Math.round((value / 1_000_000) * 10) / 10}M`
-  if (value >= 1000) return `${Math.round(value / 1024)}K`
-  return String(Math.round(value))
 }

@@ -1,0 +1,153 @@
+/* ⌘K 命令面板。遮罩只压一层, 不做磨砂 —— 磨砂会把底下的正文糊成一片,
+   而用户这时正需要「刚才那行字」当参照。 */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 15vh;
+  background: color-mix(in srgb, var(--meng-alias-scrim) 46%, transparent);
+  animation: palette-fade 120ms var(--meng-specific-ease-out) both;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(440px, 70vh);
+  overflow: hidden;
+  border: 1px solid var(--meng-alias-border-l1);
+  border-radius: var(--meng-specific-radius-xl);
+  background: var(--meng-alias-bg-surface);
+  box-shadow: var(--meng-alias-shadow-lg);
+  animation: palette-rise 140ms var(--meng-specific-ease-out) both;
+}
+
+.search {
+  flex: none;
+  width: 100%;
+  height: 46px;
+  padding: 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--meng-alias-border-l1);
+  background: transparent;
+  color: var(--meng-alias-fg-primary);
+  font-family: var(--meng-specific-font-sans);
+  font-size: var(--meng-specific-text-md);
+  outline: none;
+}
+
+.search::placeholder {
+  color: var(--meng-alias-fg-muted);
+}
+
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--meng-specific-space-2);
+  width: 100%;
+  min-height: 34px;
+  padding: 0 var(--meng-specific-space-2);
+  border: 0;
+  border-radius: var(--meng-specific-radius-md);
+  background: transparent;
+  color: var(--meng-alias-fg-secondary);
+  font: inherit;
+  font-size: var(--meng-specific-text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.row[data-active] {
+  background: var(--meng-alias-bg-selected);
+  color: var(--meng-alias-fg-primary);
+}
+
+.mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--meng-specific-radius-sm);
+  background: var(--meng-alias-bg-inset);
+  color: var(--meng-alias-fg-muted);
+  font-size: 10px;
+}
+
+.mark[data-kind='session'] {
+  color: var(--meng-alias-accent);
+}
+
+.label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hint {
+  flex: none;
+  color: var(--meng-alias-fg-muted);
+  font-size: var(--meng-specific-text-xs);
+}
+
+.groupLabel {
+  padding: 10px 8px 4px;
+  color: var(--meng-alias-fg-muted);
+  font-size: var(--meng-specific-text-xs);
+}
+
+.empty {
+  padding: var(--meng-specific-space-5);
+  color: var(--meng-alias-fg-muted);
+  font-size: var(--meng-specific-text-sm);
+  text-align: center;
+}
+
+.foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--meng-specific-space-3);
+  padding: 7px 14px;
+  border-top: 1px solid var(--meng-alias-border-l1);
+  color: var(--meng-alias-fg-muted);
+  font-size: var(--meng-specific-text-xs);
+}
+
+.foot kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  margin-right: 2px;
+  padding: 0 3px;
+  border: 1px solid var(--meng-alias-border-l1);
+  border-radius: var(--meng-specific-radius-sm);
+  background: var(--meng-alias-bg-inset);
+  color: var(--meng-alias-fg-secondary);
+  font-family: var(--meng-specific-font-mono);
+  font-size: 9px;
+}
+
+@keyframes palette-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes palette-rise {
+  from { opacity: 0; transform: translateY(-6px) scale(0.99); }
+  to { opacity: 1; transform: none; }
+}

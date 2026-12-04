@@ -17,7 +17,7 @@ import type { ConnectionState } from '@meng/transport'
 import type { createSlotRenderer } from '@meng/web-react'
 
 import type { ComposerAttachment, FileListing } from './attachments.ts'
-import type { JobRow, Message, ModifiedFile, PendingQuestion, ToolCall, WaitState } from './conversation.ts'
+import type { JobRow, Message, MessageUsage, ModifiedFile, PendingQuestion, ToolCall, WaitState } from './conversation.ts'
 import type { QueuedMessage } from './queue.ts'
 import type { SessionSummary } from './sessions.ts'
 import type { Workspace } from './workspaces.ts'
@@ -98,6 +98,16 @@ export interface ContextCompactResult {
   reason?: string
 }
 
+/** 最近一轮模型调用的用量；缓存字段只在供应商真的上报时出现。 */
+export interface ContextTokenUsage {
+  /** 未命中缓存的输入 */
+  inputTokens?: number
+  outputTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number
+}
+
 export type ComposerControls = {
   workspaces: Workspace[]
   workspaceId?: string
@@ -136,6 +146,8 @@ export type ComposerControls = {
   contextLoading?: boolean
   /** 主动压缩。返回后端结果，界面收到 `context/compacted` 后仍会重新拉状态。 */
   compactContext?: () => Promise<ContextCompactResult>
+  /** 最近一轮真实用量，并进上下文卡片显示缓存命中/写入，不另开卡片。 */
+  tokenUsage?: ContextTokenUsage
   /** git 状态。后端没有这个 op 时整块不画 */
   git?: { branch?: string; dirty?: boolean }
 }
@@ -221,6 +233,8 @@ export type ComposerApi = {
   /** 选文件 / 拖入 / 粘贴共用同一个上传入口。 */
   addFiles: (files: readonly File[]) => void
   removeAttachment: (localId: string) => void
+  /** 上传失败后重试；没有本地 File 的旧草稿不会假装能重试。 */
+  retryAttachment: (localId: string) => void
   /** 引用文件面板：读目录并把相对路径插进消息。 */
   referenceRoot: string
   listFiles: (path: string) => Promise<FileListing>
@@ -367,6 +381,12 @@ export type LayoutApi = {
   question?: QuestionPromptApi
   /** 已注册的插件后台入口数；0 时侧栏不画空分组。 */
   pluginNavCount: number
+  /** 跨会话的待处理事项：侧栏标点、状态岛闪一次，点击跳到对应会话。 */
+  attention: {
+    count: number
+    sessionIds: string[]
+    open: () => void
+  }
   /**
    * 问题卡片已经收起、但仍需告知用户的结果。
    * 典型场景: 用户提交时问题已被别处回答，接口回 409。
@@ -443,10 +463,20 @@ export type MessageRowApi = {
   whisperDelay: number
   whisperHold: number
   autoFold: boolean
+  /** 下一条用户消息已出现时，这一轮的完成态执行过程应收起。 */
+  collapseCompleted?: boolean
   readRecord?: (recordId: string) => Promise<ToolRecord>
   readAttachment?: (attachmentId: string) => Promise<{ id: string; mime: string; dataBase64: string }>
   /** 打开右侧文件详情；缺省表示当前布局不支持文件检查器。 */
   onOpenFile?: (file: ModifiedFile) => void
+  /** 把这条消息放回输入框重新编辑；不假装在后端原地改写历史。 */
+  onEditMessage?: (text: string) => void
+  /** 最后一条助手消息的“继续”入口；宿主决定具体怎么发送。 */
+  onContinue?: () => void
+  /** 失败消息的重试入口；再接不上就从上一句用户消息重新编辑。 */
+  onRetry?: () => void
+  /** 这条消息在当前窗口里的序号, 供入场动画错开节奏用; 替换者可以忽略。 */
+  index?: number
   /** 替换者必须能继续画 `conversation.tool` / `conversation.actions` 等内部的洞 */
   Slot: SlotComponent
 }

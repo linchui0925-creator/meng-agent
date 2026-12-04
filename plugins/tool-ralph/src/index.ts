@@ -56,12 +56,12 @@ export function apply(ctx: Ctx, config: RalphConfig = {}): Disposer {
     name: 'ralph',
     group: 'ralph',
     description:
-      '仅在用户明确要求 Ralph 循环或全新子智能体迭代执行时使用。每轮新开子智能体，只传固定目标、轮次和上一轮交接；完成/阻塞来自子智能体自报。',
+      'Run a Ralph loop with a fresh child agent per round. Use it when the user explicitly requests Ralph-style iterative execution. Each round receives the fixed objective, round number, and previous handoff; completion and blocked status come from the child agent.',
     parameters: {
       type: 'object',
       properties: {
-        objective: { type: 'string', description: '不可变的完整目标与验收标准' },
-        maxRounds: { type: 'number', description: `最大轮数，部署上限 ${maxRounds}` },
+        objective: { type: 'string', description: 'Fixed objective and acceptance criteria.' },
+        maxRounds: { type: 'number', description: `Maximum rounds. Deployment limit: ${maxRounds}.` },
       },
       required: ['objective'],
       additionalProperties: false,
@@ -91,22 +91,23 @@ export function apply(ctx: Ctx, config: RalphConfig = {}): Disposer {
               nextSteps: previous.nextSteps,
               blocker: previous.blocker,
             }, null, 2)
-          : '（第一轮，没有上一轮交接）'
+          : '(first round; no previous handoff)'
         let run
         try {
           run = subagent.start({
             parentSessionId,
-            title: `Ralph 第 ${round} 轮`,
+            title: `Ralph round ${round}`,
+            mainLane: 'Wait for this round handoff and verify the next state',
             objective: [
               '<ralph_round>',
-              `不可变目标：${objective}`,
-              `当前轮次：${round}/${rounds}`,
-              '工作区是跨轮长期记忆；你是一个全新子智能体，没有父对话历史。',
-              '先检查工作区当前状态，再继续未完成工作。不要调用 subagent 或 ralph。',
-              '结束时只输出一个 JSON 对象，格式：',
-              '{"status":"continue|complete|blocked","summary":"本轮实际完成什么","evidence":["验证证据"],"nextSteps":["下一轮要做什么"],"blocker":"仅 blocked 时填写"}',
-              '只有实际完成目标并通过验证才输出 complete；同一外部阻塞无法推进才输出 blocked。',
-              `上一轮交接：\n${handoff}`,
+              `Fixed objective: ${objective}`,
+              `Current round: ${round}/${rounds}`,
+              'The workspace is the long-term memory across rounds. You are a fresh child agent with no parent conversation history.',
+              'Inspect the current workspace state first, then continue unfinished work. Do not call subagent or ralph.',
+              'Return exactly one JSON object in this format:',
+              '{"status":"continue|complete|blocked","summary":"what this round actually completed","evidence":["verification evidence"],"nextSteps":["what the next round should do"],"blocker":"required only when blocked"}',
+              'Return complete only after the objective is actually complete and verified. Return blocked only when the same external blocker prevents progress.',
+              `Previous handoff:\n${handoff}`,
               '</ralph_round>',
             ].join('\n'),
             ...(call?.runId ? { runId: `${call.runId}-ralph-${round}` } : {}),

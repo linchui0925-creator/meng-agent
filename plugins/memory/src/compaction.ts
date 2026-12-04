@@ -1,67 +1,212 @@
 /**
- * Anthropic 风格的分层上下文压缩。
+ * dsh 风格的分层上下文压缩。
  *
- * 顺序：先裁旧工具结果；如果还超过预算，再把较早轮次压成结构化检查点。
- * 最近工作集保留原文，摘要以新事件追加，原始会话不修改。
+ * 原始事件只追加；压缩只替换模型当前可见的表层：
+ * 先做无模型工具结果剪枝，仍超限才用当前模型生成结构化摘要，
+ * 再用一个摘要节点替换较早的完整表层区间。
  */
+import { randomUUID } from 'node:crypto'
 import type { Ctx } from '@meng/core'
 import type { LLMService, Message, ModelInfo, StreamChunk } from '@meng/llm'
 import type { MemoryPrepareInput, MemoryPrepareResult, MemoryStatus } from '@meng/loop'
-import { compactionCheckpointMessage, type SessionService } from '@meng/session'
 import type { PromptService } from '@meng/prompt'
 import type { ToolService } from '@meng/tools'
-import { DEFAULT_PRUNE, pruneToolResults } from './prune.ts'
+import {
+  COMPACTION_CHECKPOINT_PREAMBLE,
+  RUNTIME_CONTEXT_PREAMBLE,
+  compactionCheckpointMessage,
+  toolPairingBalancedAfter,
+  toolPairingBalancedBefore,
+  type SessionService,
+  type SessionSurfaceNode,
+} from '@meng/session'
 import { estimateTokens } from './tokens.ts'
+import { DEFAULT_PRUNE, pruneToolResults } from './prune.ts'
 
 export interface CompactionConfig {
   thresholdRatio?: number
   retainRatio?: number
   summaryMaxTokens?: number
-  pruneThresholdChars?: number
-  pruneHeadChars?: number
-  pruneTailChars?: number
+  toolResultThresholdChars?: number
+  toolResultHeadChars?: number
+  toolResultTailChars?: number
+  compactionRetries?: number
 }
 
 export const DEFAULT_COMPACTION: Required<CompactionConfig> = {
   thresholdRatio: 0.8,
   retainRatio: 0.16,
   summaryMaxTokens: 8192,
-  pruneThresholdChars: DEFAULT_PRUNE.thresholdChars,
-  pruneHeadChars: DEFAULT_PRUNE.headChars,
-  pruneTailChars: DEFAULT_PRUNE.tailChars,
+  toolResultThresholdChars: DEFAULT_PRUNE.thresholdChars,
+  toolResultHeadChars: DEFAULT_PRUNE.headChars,
+  toolResultTailChars: DEFAULT_PRUNE.tailChars,
+  compactionRetries: 1,
+}
+
+/**
+ * Synthetic messages also use the `user` role so providers accept them between
+ * real turns. They must not become compaction boundaries.
+ */
+const SYNTHETIC_USER_PREFIXES = [
+  COMPACTION_CHECKPOINT_PREAMBLE,
+  RUNTIME_CONTEXT_PREAMBLE,
+  '<runtime-snapshot>',
+  '[Tool availability changed]',
+  '[Subagent ',
+  '[Background job ',
+  '[Runtime supervisor]',
+  '[Runtime reminder]',
+  '[Repeated tool call]',
+  '[Repeated read skipped:',
+  '[Repeated read joined',
+  '[Tool block reminder]',
+] as const
+
+function isUserTurnMessage(message: Message): boolean {
+  if (message.role !== 'user') return false
+  const text = message.content
+    .filter((block): block is Extract<Message['content'][number], { type: 'text' }> => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+    .trimStart()
+  return !SYNTHETIC_USER_PREFIXES.some((prefix) => text.startsWith(prefix))
 }
 
 export const COMPACTION_INSTRUCTION = [
-  'You are a compaction engine for an AI coding assistant. Condense the conversation above into a structured checkpoint so another model can resume the work without losing essential context.',
+  'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.',
   '',
-  'Output exactly the Markdown structure below, keeping every section in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section and never remove a section.',
+  'Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
   '',
-  '## 主要请求与目标',
-  '- [用户的原始目标和后续变化；需要精确措辞时引用原文]',
+  '## Primary Request and Intent',
+  '- [the user original and evolving goals; quote verbatim where exact wording matters]',
   '',
-  '## 关键技术概念',
-  '- [技术、框架、模式和约定]',
+  '## Key Technical Concepts',
+  '- [technologies, frameworks, patterns, and conventions in play]',
   '',
-  '## 文件与代码',
-  '- [精确路径：为什么重要，以及关键改动或片段]',
+  '## Files and Code',
+  '- [exact path: why it matters, key changes or snippets]',
   '',
-  '## 错误与修复',
-  '- [错误：怎么修复的，用户反馈了什么]',
+  '## Errors and Fixes',
+  '- [error: how it was resolved, plus related user feedback]',
   '',
-  '## 待办任务',
-  '- [明确要求但尚未完成的工作]',
+  '## Pending Jobs',
+  '- [explicitly requested work not yet completed]',
   '',
-  '## 当前工作',
-  '- [检查点发生时正在进行的精确工作]',
+  '## Current Work',
+  '- [precisely what was in progress at this checkpoint]',
   '',
-  '## 下一步',
-  '- [与最近请求一致的下一个动作；没有就写 (none)]',
+  '## Next Step',
+  '- [the single next action, directly in line with the most recent request, or "(none)"]',
   '',
-  '## 关键上下文',
-  '- [决策及理由、约束、用户偏好、开放问题、继续任务所需的数据]',
+  '## Critical Context',
+  '- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]',
   '',
-  'Rules: preserve exact file paths, commands, error strings, identifiers, numbers, function signatures and syntax. Capture user corrections faithfully. Do not mention this summarization request or that the context was compacted. Do not call tools. Output only the checkpoint text. If an existing checkpoint is present, merge still-true facts and drop stale ones instead of copying it verbatim.',
+  'Rules:',
+  '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
+  '- Capture user feedback and explicit instructions faithfully, especially corrections.',
+  '- Do NOT mention this summarization request or that the context was compacted.',
+  '- Output only the checkpoint text: do not call any tool or take any other action.',
+  '- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.',
 ].join('\n')
+
+export interface CompactableSurfaceRange {
+  keepFromIdx: number
+  startSeq: number
+  endSeq: number
+  shadowedSeqs: number[]
+  prefix: Message[]
+  tail: Message[]
+}
+
+/**
+ * 从最老的完整表层单元开始选压缩范围，保留最近一段原文。
+ * `retainTokens = 0` 用于手动压缩：只保留最后一个安全单元。
+ */
+export function selectCompactableSurfaceRange(
+  nodes: readonly SessionSurfaceNode[],
+  retainTokens: number,
+  messages?: readonly Message[],
+): CompactableSurfaceRange | null {
+  if (nodes.length === 0) return null
+  const aligned = messages && messages.length === nodes.length
+    ? messages
+    : nodes.map((node) => node.message)
+  if (nodes.length !== aligned.length) return null
+
+  let accumulated = 0
+  let keepFromIdx = nodes.length
+  for (let index = nodes.length - 1; index >= 0; index--) {
+    accumulated += Math.max(1, estimateTokens([aligned[index]!]))
+    keepFromIdx = index
+    if (accumulated >= retainTokens) break
+  }
+  if (keepFromIdx === 0) return null
+
+  while (keepFromIdx > 0 && !toolPairingBalancedBefore(nodes, keepFromIdx)) {
+    keepFromIdx--
+  }
+  if (keepFromIdx === 0) return null
+  if (!toolPairingBalancedAfter(nodes, keepFromIdx)) return null
+
+  return {
+    keepFromIdx,
+    startSeq: nodes[0]!.seq,
+    endSeq: nodes[keepFromIdx - 1]!.seq,
+    shadowedSeqs: nodes.slice(0, keepFromIdx).map((node) => node.seq),
+    prefix: aligned.slice(0, keepFromIdx),
+    tail: aligned.slice(keepFromIdx),
+  }
+}
+
+function displayPrunedMessages(
+  messages: readonly Message[],
+  replacements: readonly { callId?: string; originalChars: number; summary: string }[],
+): Message[] {
+  const byCall = new Map(replacements.flatMap((item) => item.callId ? [[item.callId, item] as const] : []))
+  if (byCall.size === 0) return [...messages]
+  return messages.map((message) => ({
+    ...message,
+    content: message.content.map((block) => {
+      if (block.type !== 'tool-result' || !block.toolCallId) return block
+      const replacement = byCall.get(block.toolCallId)
+      if (!replacement) return block
+      const nonText = block.content.filter((item) => item.type !== 'text')
+      return {
+        ...block,
+        content: [{
+          type: 'text' as const,
+          text: `[Compressed tool result; ${replacement.originalChars} chars originally]\n${replacement.summary}`,
+        }, ...nonText],
+        truncated: true,
+        bytes: replacement.originalChars,
+      }
+    }),
+  }))
+}
+
+const activeCompactions = new Map<string, string>()
+
+function recoverStaleCompactionLocks(session: SessionService, sessionId: string): void {
+  const open = new Set<string>()
+  for (const event of session.read(sessionId)) {
+    if (event.type === 'context/compaction-started') {
+      const id = (event.data as { compactionId?: unknown } | null)?.compactionId
+      if (typeof id === 'string' && id) open.add(id)
+    }
+    if (event.type === 'context/compaction-ended') {
+      const id = (event.data as { compactionId?: unknown } | null)?.compactionId
+      if (typeof id === 'string') open.delete(id)
+    }
+  }
+  for (const compactionId of open) {
+    session.append(sessionId, 'context/compaction-ended', {
+      compactionId,
+      ok: false,
+      recovered: true,
+      error: 'stale compaction lock recovered after restart',
+    })
+  }
+}
 
 export async function prepareContext(
   ctx: Ctx,
@@ -74,71 +219,168 @@ export async function prepareContext(
   const session = ctx.get<SessionService>('session')
   if (!llm || !session) return { messages: input.messages, compacted: false }
 
-  const pruned = pruneToolResults(input.messages, {
-    thresholdChars: policy.pruneThresholdChars,
-    headChars: policy.pruneHeadChars,
-    tailChars: policy.pruneTailChars,
-  })
-  const beforeTokens = estimateTokens(pruned.messages, input.system, input.tools)
+  const beforeTokens = estimateTokens(input.messages, input.system, input.tools)
   const target = modelInfoOf(llm, input.model)
   if (!target?.contextWindow || target.contextWindow <= 0) {
-    return { messages: pruned.messages, compacted: false, estimatedInputTokens: beforeTokens, reason: '模型没有报告上下文窗口' }
+    return { messages: input.messages, compacted: false, estimatedInputTokens: beforeTokens, reason: '模型没有报告上下文窗口' }
   }
   const thresholdTokens = Math.floor(target.contextWindow * policy.thresholdRatio)
   if (!options.force && beforeTokens < thresholdTokens) {
-    return { messages: pruned.messages, compacted: false, estimatedInputTokens: beforeTokens }
+    return { messages: input.messages, compacted: false, estimatedInputTokens: beforeTokens }
   }
 
-  const keepStart = retainStart(pruned.messages, Math.floor(target.contextWindow * policy.retainRatio))
-  if (keepStart <= 0) {
-    return { messages: pruned.messages, compacted: false, estimatedInputTokens: beforeTokens, reason: '没有可压缩的较早轮次' }
+  const compactionId = activeCompactions.get(input.sessionId)
+  if (compactionId) {
+    return {
+      messages: input.messages,
+      compacted: false,
+      estimatedInputTokens: beforeTokens,
+      reason: `压缩任务 ${compactionId} 正在执行`,
+    }
   }
 
-  const events = session.read(input.sessionId)
-  const turnSeqs = events.filter((event) => event.type === 'turn/started').map((event) => event.seq)
-  const keptUserCount = pruned.messages.slice(keepStart).filter((message) => message.role === 'user').length
-  const firstRetainedUser = turnSeqs[turnSeqs.length - keptUserCount]
-  if (firstRetainedUser === undefined) {
-    return { messages: pruned.messages, compacted: false, estimatedInputTokens: beforeTokens, reason: '没有可压缩的较早轮次' }
-  }
-  const throughSeq = firstRetainedUser - 1
-  const prefix = pruned.messages.slice(0, keepStart)
-  if (prefix.length === 0) {
-    return { messages: pruned.messages, compacted: false, estimatedInputTokens: beforeTokens }
-  }
-
-  let summary: string
+  const ownerId = randomUUID()
+  activeCompactions.set(input.sessionId, ownerId)
   try {
-    summary = await summarize(ctx, llm, input, target, prefix, policy.summaryMaxTokens)
-  } catch (err) {
-    console.warn(`[meng] memory compaction 摘要失败，使用确定性裁剪: ${(err as Error).message}`)
-    summary = fallbackSummary(prefix)
-  }
-  if (summary.trim() === '') {
-    return { messages: pruned.messages, compacted: false, estimatedInputTokens: beforeTokens }
-  }
+    recoverStaleCompactionLocks(session, input.sessionId)
 
-  const messages = [compactionCheckpointMessage(summary), ...pruned.messages.slice(keepStart)]
-  const afterTokens = estimateTokens(messages, input.system, input.tools)
-  const event = session.append(input.sessionId, 'context/compacted', {
-    summary: summary.trim(),
-    throughSeq,
-    trigger: options.force ? 'manual' : 'pressure',
-    provider: target.provider,
-    model: target.model,
-    estimatedInputTokens: beforeTokens,
-    beforeTokens,
-    afterTokens,
-    retainedMessages: pruned.messages.length - keepStart,
-    ...(input.runId ? { runId: input.runId } : {}),
-  })
-  return {
-    messages,
-    compacted: true,
-    estimatedInputTokens: afterTokens,
-    beforeTokens,
-    afterTokens,
-    summarySeq: event.seq,
+    let currentMessages = input.messages
+    let pruned = 0
+    if (!options.force) {
+      const prunedResult = pruneToolResults(currentMessages, {
+        thresholdChars: policy.toolResultThresholdChars,
+        headChars: policy.toolResultHeadChars,
+        tailChars: policy.toolResultTailChars,
+      })
+      if (prunedResult.pruned > 0) {
+        for (const replacement of prunedResult.replacements) {
+          session.append(input.sessionId, 'context/tool-result-replaced', {
+            ...(replacement.callId ? { callId: replacement.callId } : {}),
+            summary: replacement.summary,
+            originalChars: replacement.originalChars,
+            summaryChars: replacement.summary.length,
+            mode: 'head-tail',
+            trigger: 'pressure',
+            provider: target.provider,
+            model: target.model,
+            ...(input.runId ? { runId: input.runId } : {}),
+          })
+        }
+        currentMessages = displayPrunedMessages(prunedResult.messages, prunedResult.replacements)
+        pruned = prunedResult.pruned
+      }
+      const prunedTokens = estimateTokens(currentMessages, input.system, input.tools)
+      if (prunedTokens < thresholdTokens) {
+        return {
+          messages: currentMessages,
+          compacted: pruned > 0,
+          estimatedInputTokens: prunedTokens,
+          beforeTokens,
+          afterTokens: prunedTokens,
+          reason: pruned > 0 ? '工具结果剪枝后已低于阈值' : undefined,
+        }
+      }
+    }
+
+    const historyStart = Math.max(0, Math.min(input.historyStart ?? 0, currentMessages.length))
+    const historyEnd = Math.max(historyStart, Math.min(input.historyEnd ?? currentMessages.length, currentMessages.length))
+    const retainTokens = options.force ? 0 : Math.floor(target.contextWindow * policy.retainRatio)
+    const attempts = options.force ? 1 : 1 + Math.max(0, policy.compactionRetries)
+    let latestSummarySeq: number | undefined
+    let compacted = pruned > 0
+    let afterTokens = estimateTokens(currentMessages, input.system, input.tools)
+    let reason: string | undefined
+
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const nodes = session.surface(input.sessionId, {
+        ...(input.afterSeq === undefined ? {} : { afterSeq: input.afterSeq }),
+      })
+      const history = currentMessages.slice(historyStart, historyEnd)
+      const selection = selectCompactableSurfaceRange(nodes, retainTokens, history)
+      if (!selection) {
+        reason = compacted ? '没有更多可压缩的较早表层' : '没有可压缩的较早表层'
+        break
+      }
+
+      const attemptBefore = estimateTokens(currentMessages, input.system, input.tools)
+      session.append(input.sessionId, 'context/compaction-started', {
+        compactionId: ownerId,
+        trigger: options.force ? 'manual' : 'pressure',
+        provider: target.provider,
+        model: target.model,
+        beforeTokens: attemptBefore,
+        ...(input.runId ? { runId: input.runId } : {}),
+      })
+
+      try {
+        const summary = (await summarize(llm, input, target, selection.prefix, policy.summaryMaxTokens)).trim()
+        if (!summary) throw new Error('摘要为空')
+        const candidateHistory = [compactionCheckpointMessage(summary), ...selection.tail]
+        const candidate = [
+          ...currentMessages.slice(0, historyStart),
+          ...candidateHistory,
+          ...currentMessages.slice(historyEnd),
+        ]
+        const candidateTokens = estimateTokens(candidate, input.system, input.tools)
+        if (candidateTokens >= attemptBefore) {
+          throw new Error(`摘要没有缩小上下文 (${attemptBefore} → ${candidateTokens})`)
+        }
+
+        const summaryEvent = session.append(input.sessionId, 'context/compacted', {
+          compactionId: ownerId,
+          summary,
+          surfaceOp: { op: 'replace', start: selection.startSeq, end: selection.endSeq },
+          shadowedSeqs: selection.shadowedSeqs,
+          startSeq: selection.startSeq,
+          endSeq: selection.endSeq,
+          retainedSeqs: nodes.slice(selection.keepFromIdx).map((node) => node.seq),
+          trigger: options.force ? 'manual' : 'pressure',
+          provider: target.provider,
+          model: target.model,
+          beforeTokens: attemptBefore,
+          afterTokens: candidateTokens,
+          retainedMessages: selection.tail.length,
+          ...(input.runId ? { runId: input.runId } : {}),
+        })
+        session.append(input.sessionId, 'context/compaction-ended', {
+          compactionId: ownerId,
+          ok: true,
+          summarySeq: summaryEvent.seq,
+        })
+        currentMessages = candidate
+        afterTokens = candidateTokens
+        latestSummarySeq = summaryEvent.seq
+        compacted = true
+        reason = undefined
+        if (options.force || afterTokens < thresholdTokens) break
+        reason = `压缩后仍超过阈值 (${afterTokens} >= ${thresholdTokens})`
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        try {
+          session.append(input.sessionId, 'context/compaction-ended', {
+            compactionId: ownerId,
+            ok: false,
+            error: message,
+          })
+        } catch (closeErr) {
+          console.warn(`[meng] compaction end 写入失败，保留未闭合锁: ${(closeErr as Error).message}`)
+        }
+        reason = `压缩失败，原历史保持不变: ${message}`
+        break
+      }
+    }
+
+    return {
+      messages: currentMessages,
+      compacted,
+      estimatedInputTokens: afterTokens,
+      ...(beforeTokens !== afterTokens ? { beforeTokens } : {}),
+      ...(compacted ? { afterTokens } : {}),
+      ...(latestSummarySeq === undefined ? {} : { summarySeq: latestSummarySeq }),
+      ...(reason ? { reason } : {}),
+    }
+  } finally {
+    activeCompactions.delete(input.sessionId)
   }
 }
 
@@ -167,17 +409,20 @@ export async function statusOf(
     }
   }
   const history = session.project(input.sessionId)
-  const system = prompt ? await prompt.render({ sessionId: input.sessionId }) : ''
   const activeTools = tools?.active() ?? []
+  const system = prompt
+    ? await prompt.render({ sessionId: input.sessionId, availableTools: activeTools.map((tool) => tool.name) })
+    : ''
   const usedTokens = estimateTokens(history, system, activeTools)
   const target = modelInfoOf(llm, input.model ?? '')
   const events = session.read(input.sessionId)
   const compactions = events.filter((event) => event.type === 'context/compacted')
   const last = compactions.at(-1)
-  const keepStart = target?.contextWindow
-    ? retainStart(history, Math.floor(target.contextWindow * policy.retainRatio))
+  const nodes = session.surface(input.sessionId)
+  const retainTokens = target?.contextWindow
+    ? Math.floor(target.contextWindow * policy.retainRatio)
     : 0
-  const canCompact = Boolean(target?.contextWindow && keepStart > 0)
+  const canCompact = Boolean(target?.contextWindow && selectCompactableSurfaceRange(nodes, retainTokens, history))
   return {
     sessionId: input.sessionId,
     ...(input.model ? { model: input.model } : {}),
@@ -205,9 +450,9 @@ function modelInfoOf(llm: LLMService, model: string): (ModelInfo & { provider: s
   }
 }
 
-/** 挑一个以用户轮次为边界的保留尾巴，避免切断工具调用/结果配对。 */
+/** 兼容旧测试/调用方的用户轮次保留算法；生产选择使用表层节点。 */
 export function retainStart(messages: readonly Message[], retainTokens: number): number {
-  const userIndexes = messages.flatMap((message, index) => (message.role === 'user' ? [index] : []))
+  const userIndexes = messages.flatMap((message, index) => (isUserTurnMessage(message) ? [index] : []))
   if (userIndexes.length === 0) return 0
   let start = messages.length
   for (let index = userIndexes.length - 1; index >= 0; index--) {
@@ -220,16 +465,17 @@ export function retainStart(messages: readonly Message[], retainTokens: number):
 }
 
 async function summarize(
-  ctx: Ctx,
   llm: LLMService,
   input: MemoryPrepareInput,
   target: ModelInfo & { provider: string; model: string },
   prefix: readonly Message[],
   maxTokens: number,
 ): Promise<string> {
+  const systemText = input.system.trim() ||
+    'You compress conversation history into a durable technical checkpoint. Follow the requested structure exactly.'
   const system: Message = {
     role: 'system',
-    content: [{ type: 'text', text: 'You compress conversation history into a durable technical checkpoint. Follow the requested structure exactly.' }],
+    content: [{ type: 'text', text: systemText }],
   }
   const instruction: Message = {
     role: 'user',
@@ -240,21 +486,11 @@ async function summarize(
     model: target.model,
     provider: target.provider,
     messages: [system, ...prefix, instruction],
+    tools: input.tools,
     maxTokens,
     ...(input.signal ? { signal: input.signal } : {}),
   }) as AsyncIterable<StreamChunk>) {
     if (chunk.type === 'text-delta') text += chunk.text
   }
   return text.trim()
-}
-
-function fallbackSummary(messages: readonly Message[]): string {
-  const lines: string[] = []
-  for (const message of messages) {
-    const text = message.content.map((block) => (block.type === 'text' ? block.text : '')).join('').trim()
-    if (!text) continue
-    lines.push(`${message.role}: ${text.replace(/\s+/g, ' ').slice(0, 1200)}`)
-  }
-  const body = lines.join('\n').slice(-12_000) || '(none)'
-  return `## 主要请求与目标\n- ${body}\n\n## 关键技术概念\n- (none)\n\n## 文件与代码\n- (none)\n\n## 错误与修复\n- (none)\n\n## 待办任务\n- (none)\n\n## 当前工作\n- 自动摘要失败，保留最近工作集。\n\n## 下一步\n- 继续当前任务。\n\n## 关键上下文\n- 以上内容由确定性裁剪生成。`
 }

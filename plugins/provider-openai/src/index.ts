@@ -717,6 +717,7 @@ export function apply(ctx: Ctx): Disposer {
       const found: DiscoveredModel[] = []
       let url = lister.url(listing)
       const maxPages = lister.maxPages ?? 1
+      try {
       for (let page = 0; page < maxPages; page++) {
         let body: unknown
         try {
@@ -735,6 +736,27 @@ export function apply(ctx: Ctx): Disposer {
         found.push(...got.models)
         if (got.next === undefined) break
         url = got.next
+      }
+      } catch (error) {
+        /**
+         * 有些网关（本机代理 / 内部端点）根本不实现 `/models`，返回 `{models:[]}` 或直接 404。
+         * 路由里已经手写了模型时，「获取可用模型」应该把这批手写模型原样还回去 ——
+         * 让设置页报一个用户无法处理的错误，只会逼他们再找到同一个答案。
+         */
+        const manual = profile?.models ?? []
+        if (manual.length > 0 && error instanceof LlmError && error.code === LLM_CODE.DISCOVERY_FAILED) {
+          return manual.map((m) => ({
+            id: m.id,
+            ...(m.name ? { name: m.name } : {}),
+            ...(m.contextWindow === undefined ? {} : { contextWindow: m.contextWindow }),
+            ...(m.maxTokens === undefined ? {} : { maxTokens: m.maxTokens }),
+            ...(m.input === undefined ? {} : { input: m.input }),
+            ...(m.reasoning === undefined ? {} : { reasoning: m.reasoning }),
+            ...(m.reasoningEfforts === undefined ? {} : { reasoningEfforts: m.reasoningEfforts }),
+            ...(m.defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort: m.defaultReasoningEffort }),
+          }))
+        }
+        throw error
       }
     const result = withVendorFacts(baseURL, withCapacity(found, directoryModels))
     if (profile && request.provider && request.baseURL === undefined

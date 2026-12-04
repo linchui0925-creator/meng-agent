@@ -1,0 +1,3 @@
+- insert:
+    - id: meng-pet
+      name: '@meng/plugin-meng-pet'

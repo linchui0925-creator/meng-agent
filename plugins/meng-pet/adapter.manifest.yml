@@ -1,0 +1,12 @@
+source:
+  kind: ui
+  package: "@meng/plugin-meng-pet"
+runtime:
+  mode: in-process
+  dataRoot: .meng/meng-pet
+capabilities:
+  tools: [meng-pet_say]
+compatibility:
+  reusable: []
+  mapped: [tools]
+  unsupported: []

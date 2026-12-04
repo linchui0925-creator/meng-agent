@@ -9,8 +9,14 @@
     ".": "./src/index.ts",
     "./package.json": "./package.json"
   },
-  "files": ["src"],
+  "files": [
+    "src"
+  ],
   "dependencies": {
-    "@meng/session": "workspace:*"
+    "@meng/session": "workspace:*",
+    "@meng/tools": "workspace:*"
+  },
+  "scripts": {
+    "test": "for f in test/*.ts; do node --experimental-strip-types \"$f\" || exit 1; done"
   }
 }

@@ -6,7 +6,7 @@
  * 这里只保留问题本身, 避免同一段内容把对话框撑成阅读器。
  */
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Button, Input } from '@meng/ui'
 
@@ -32,6 +32,11 @@ export function QuestionCard({ question, queue, selectQuestion, submitAnswers, b
   const selectedKey = selected[question.questionId]
   const hasMultiple = questions.length > 1
   const sourceAvailable = question.toolName !== undefined || question.callId !== undefined
+
+  useEffect(() => {
+    const timer = requestAnimationFrame(() => inputRef.current?.focus())
+    return () => cancelAnimationFrame(timer)
+  }, [question.questionId])
 
   function setDraft(value: string): void {
     setDrafts((current) => ({ ...current, [question.questionId]: value }))

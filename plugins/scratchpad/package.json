@@ -1,0 +1,39 @@
+{
+  "name": "@meng/plugin-scratchpad",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "随手记 / 灵感速记：侧边栏输入框，按日期落成 markdown，支持搜索、删除，并给 AI 提供搜索与读取笔记的工具",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "client", "meng.patch.yml", "README.md"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && vite build",
+    "test": "node --test test/store.test.mjs"
+  },
+  "peerDependencies": { "@meng/core": ">=0.0.0", "@meng/ui": ">=0.0.0" },
+  "devDependencies": {
+    "@meng/core": "workspace:*",
+    "@meng/modules": "workspace:*",
+    "@meng/ui": "workspace:*",
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "react": "^19.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.0"
+  },
+  "meng": {
+    "plugin": { "apiVersion": 1, "id": "scratchpad", "patch": "./meng.patch.yml" },
+    "client": {
+      "platforms": ["web", "desktop", "mobile"],
+      "immediately": false,
+      "slots": ["sidebar.panellist", "main"]
+    }
+  }
+}

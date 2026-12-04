@@ -17,6 +17,8 @@ export interface SubagentRequest {
   objective: string
   title?: string
   role?: SubagentRole
+  /** 子代理运行时父代理负责的非重叠工作线。 */
+  mainLane?: string
   /** Worker 可写的路径范围；相对工作区。Explorer/Reviewer 不需要。 */
   writeScope?: string[]
   workspace?: string
@@ -32,6 +34,7 @@ export interface SubagentResult {
   summary: string
   error?: string
   role?: SubagentRole
+  mainLane?: string
   writeScope?: string[]
   startedAt: number
   finishedAt: number
@@ -44,6 +47,8 @@ export interface SubagentSnapshot {
   status: SubagentLiveStatus
   settled: boolean
   role?: SubagentRole
+  objective?: string
+  mainLane?: string
   writeScope?: string[]
   startedAt: number
   lastActivityAt: number
@@ -62,6 +67,8 @@ export interface SubagentRun {
   id: string
   sessionId: string
   role?: SubagentRole
+  objective?: string
+  mainLane?: string
   writeScope?: string[]
   startedAt: number
   done: Promise<SubagentResult>

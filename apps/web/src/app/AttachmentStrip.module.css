@@ -94,3 +94,23 @@
   outline: 2px solid var(--meng-alias-focus-ring);
   outline-offset: 1px;
 }
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.retry {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--meng-alias-danger);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.retry:hover { background: var(--meng-alias-bg-hover); }
+.retry:focus-visible { outline: 2px solid var(--meng-alias-focus-ring); outline-offset: 1px; }

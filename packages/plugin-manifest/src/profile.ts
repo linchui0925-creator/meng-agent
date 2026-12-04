@@ -178,6 +178,39 @@ export class ProfileStore {
     return this.read()
   }
 
+  /**
+   * 读这个插件已获用户确认的替换键 (`kind:target`)。
+   * 没有记录 = 一个都没批准, 装载时任何顶替声明都不生效。
+   */
+  replacesApproved(name: string): string[] {
+    const { pkg } = this.read()
+    const config = pkg.meng?.profile?.plugins?.[name]
+    const raw = config?.['replacesApproved']
+    return Array.isArray(raw)
+      ? raw.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+      : []
+  }
+
+  /** 写入用户确认过的替换批准。空数组等价于清空。 */
+  setReplacesApproved(name: string, keys: readonly string[]): ProfileState {
+    const pkg = this.read().pkg
+    const profile = this.profile(pkg)
+    if (!profile.bundles.includes(name)) throw new Error(`profile 未安装插件: ${name}`)
+    profile.plugins ??= {}
+    const clean = [...new Set(keys.filter((item) => typeof item === 'string' && item.trim() !== ''))]
+    const next = { ...profile.plugins[name] }
+    if (clean.length) next['replacesApproved'] = clean
+    else delete next['replacesApproved']
+    profile.plugins[name] = next
+    this.write(pkg)
+    return this.read()
+  }
+
+  /** 撤销全部替换批准: 插件仍在, 但重启后不再顶替任何东西。 */
+  clearReplacesApproved(name: string): ProfileState {
+    return this.setReplacesApproved(name, [])
+  }
+
   setConfig(name: string, config: ProfilePluginRecord): ProfileState {
     const pkg = this.read().pkg
     const profile = this.profile(pkg)

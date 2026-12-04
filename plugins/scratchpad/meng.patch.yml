@@ -1,0 +1,3 @@
+- insert:
+    - id: scratchpad
+      name: '@meng/plugin-scratchpad'

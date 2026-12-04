@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto'
 
 import type { Ctx, Disposer } from '@meng/core'
 import type { LoopService } from '@meng/loop'
+import { hasAvailableTool, type PromptService } from '@meng/prompt'
 import type { SessionEvent, SessionService } from '@meng/session'
 import type { ToolService } from '@meng/tools'
 import { HttpError, type WebService } from '@meng/web'
 
 export const name = 'meng-plugin-goal'
-export const inject = ['session', 'tools', 'loop']
+export const inject = ['session', 'tools', 'loop', 'prompt']
 
 export type GoalPhase = 'active' | 'paused' | 'completed' | 'blocked'
 
@@ -92,7 +93,7 @@ export function apply(ctx: Ctx, config: GoalConfig = {}): Disposer {
   const session = ctx.get<SessionService>('session')
   const tools = ctx.get<ToolService>('tools')
   const loop = ctx.get<LoopService>('loop')
-  const prompt = ctx.get<{ section(section: { id: string; order: number; render: () => string }): Disposer }>('prompt')
+  const prompt = ctx.get<PromptService>('prompt')
   if (!session || !tools || !loop || !prompt) throw new Error('goal 需要 session / tools / loop / prompt')
 
   const sessionService: SessionService = session
@@ -108,7 +109,7 @@ export function apply(ctx: Ctx, config: GoalConfig = {}): Disposer {
   offs.push(tools.register({
     name: 'get_goal',
     group: 'goal',
-    description: '读取当前会话的长期目标、阶段、轮次和阻塞原因。',
+    description: 'Return the current goal, phase, round count, and blocked reason.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     handler(_args, _ctx, call) {
       const sessionId = call?.sessionId
@@ -121,12 +122,12 @@ export function apply(ctx: Ctx, config: GoalConfig = {}): Disposer {
   offs.push(tools.register({
     name: 'create_goal',
     group: 'goal',
-    description: '为一个需要多轮持续完成的目标创建长期 Goal。普通单轮任务不要创建；同一会话最多一个当前目标。',
+    description: 'Create a goal for work that requires multiple rounds. A session has at most one current goal.',
     parameters: {
       type: 'object',
       properties: {
-        objective: { type: 'string', description: '完整、可验收的目标' },
-        maxGoalRounds: { type: 'number', description: '最多自动续轮数；缺省使用部署上限' },
+        objective: { type: 'string', description: 'Complete, verifiable objective.' },
+        maxGoalRounds: { type: 'number', description: 'Maximum automatic rounds. Defaults to the deployment cap.' },
       },
       required: ['objective'],
       additionalProperties: false,
@@ -163,7 +164,7 @@ export function apply(ctx: Ctx, config: GoalConfig = {}): Disposer {
   offs.push(tools.register({
     name: 'update_goal',
     group: 'goal',
-    description: '修改、暂停、恢复、完成或阻塞当前长期目标。先 get_goal 并使用精确 id/revision。完成必须基于实际验证证据。',
+    description: 'Edit, pause, resume, complete, or block the current goal. Call get_goal first and use the exact id and revision. Completion requires verification evidence.',
     parameters: {
       type: 'object',
       properties: {
@@ -231,12 +232,14 @@ export function apply(ctx: Ctx, config: GoalConfig = {}): Disposer {
   offs.push(prompt.section({
     id: 'tool/goal',
     order: 124,
-    render: () => [
-      '只为一个需要多轮持续完成、可验收的目标创建 Goal；普通单轮工作不要创建。',
-      '同一会话最多一个当前 Goal。先 get_goal，再使用精确 id/revision 调 update_goal。',
-      '每轮都要基于工作区和测试结果推进；完成前必须有证据。仅当同一阻塞条件持续三次且无法推进时才标记 blocked。',
-      '用户暂停或停止后不要自行恢复；只有用户明确要求继续时才 update_goal resume。',
-    ].join('\n'),
+    render: (_ctx, input) => hasAvailableTool(input, ['get_goal', 'create_goal', 'update_goal'])
+      ? [
+          'goal: use for multi-round work with verifiable acceptance criteria.',
+          'A session has at most one current goal. Use get_goal and the exact id/revision before updating it.',
+          'Report completion only with workspace and test evidence. Use blocked when the same blocker prevents progress.',
+          'A paused or stopped goal remains paused until the user explicitly resumes it.',
+        ].join('\n')
+      : '',
   }))
 
   async function runGoalRound(sessionId: string): Promise<void> {
@@ -268,9 +271,9 @@ export function apply(ctx: Ctx, config: GoalConfig = {}): Disposer {
         sessionId,
         text: [
           `<goal_round id="${next.id}" round="${next.roundsStarted}/${next.maxGoalRounds}">`,
-          `目标：${next.objective}`,
-          '这是同一会话的自动续轮。不要从头重做；先检查工作区、已有改动和测试结果，继续完成尚未满足的验收条件。',
-          '有实际进展就继续；目标全部达成时调用 update_goal complete。只有同一阻塞条件持续且无法推进时才调用 update_goal blocked。',
+          `Objective: ${next.objective}`,
+          'This is an automatic continuation in the same session. Do not start over. Inspect the workspace, existing changes, and test results, then complete the unmet acceptance criteria.',
+          'Continue while there is real progress. Call update_goal complete when every objective is met. Call update_goal blocked only when the same blocker persists and prevents progress.',
           '</goal_round>',
         ].join('\n'),
         ...(model ? { model } : {}),

@@ -119,23 +119,21 @@ export function registerBuiltinOps(
     /**
      * 工作区 = **目录的绝对路径**（不是 uuid，见 §1.16 第 1 条）。
      *
-     * 缺省 / 空串 = 普通任务 —— **不写空串进去**：空串会变成一个 id 为空的
-     * 工作区，前端还得再判一次，而"没有"和"空"在界面上是两种画法。
+     * 没选目录时绑定当前默认根（本机电脑 / 设置页里的 sandbox.root），
+     * 不再偷偷使用进程启动目录。这样同一句任务无论从仓库、应用包还是
+     * 云电脑启动，都落在同一个可见工作区里。
      */
     const rawWorkspace = payload.workspace
     const requested = rawWorkspace !== undefined && rawWorkspace !== null && String(rawWorkspace).trim() !== ''
       ? String(rawWorkspace)
-      : (process.env['MENG_DEFAULT_WORKSPACE']?.trim() || process.cwd())
-    let workspace: string | undefined
-    if (requested.trim() !== '') {
-      workspace = normalizePath(requested)
-      // 目录没了就明确拒掉：让它"创建成功但所有工具都跑不动"是更坏的失败
-      if (!existsSync(workspace)) throw new HttpError('bad-request', `工作区不存在: ${workspace}`)
-      if (!statSync(workspace).isDirectory()) throw new HttpError('bad-request', `不是目录: ${workspace}`)
-    }
+      : sandboxRoot(ctx)
+    const workspace = normalizePath(requested)
+    // 目录没了就明确拒掉：让它"创建成功但所有工具都跑不动"是更坏的失败
+    if (!existsSync(workspace)) throw new HttpError('bad-request', `工作区不存在: ${workspace}`)
+    if (!statSync(workspace).isDirectory()) throw new HttpError('bad-request', `不是目录: ${workspace}`)
     const sessionId = randomUUID().slice(0, 8)
-    session().append(sessionId, 'session/created', { title, ...(workspace ? { workspace } : {}) })
-    return { sessionId, at: Date.now(), ...(workspace ? { workspace } : {}) }
+    session().append(sessionId, 'session/created', { title, workspace })
+    return { sessionId, at: Date.now(), workspace }
   })
 
   op('session.list', () => session().sessions().filter((item) => !isInternalSessionId(item.sessionId)))
@@ -154,15 +152,28 @@ export function registerBuiltinOps(
    */
   op('workspace.list', () => {
     const store = ctx.get<WorkspaceStore>('workspaces')
+    const launchRoot = process.env['MENG_LAUNCH_ROOT']?.trim()
+      ? normalizePath(process.env['MENG_LAUNCH_ROOT']!.trim())
+      : undefined
+    const nameOf = (path: string, fallback?: string): string => {
+      if (launchRoot && path === launchRoot) return '本机电脑'
+      return fallback || basename(path) || path
+    }
     const seen = new Map<string, { id: string; name: string; path: string }>()
     for (const w of store?.list() ?? []) {
       if (w.missing) continue
-      seen.set(w.path, { id: w.path, name: w.name, path: w.path })
+      seen.set(w.path, { id: w.path, name: nameOf(w.path, w.name), path: w.path })
     }
     for (const s of session().sessions().filter((item) => !isInternalSessionId(item.sessionId))) {
       const path = s.workspace
       if (!path || seen.has(path) || !existsSync(path)) continue
-      seen.set(path, { id: path, name: basename(path) || path, path })
+      seen.set(path, { id: path, name: nameOf(path), path })
+    }
+    // 默认根要在“还没开过会话”时也出现在选择器里；否则用户看不到
+    // 当前默认工作区到底在哪儿。自动生成的 launch-root 用人话名。
+    const fallback = sandboxRoot(ctx)
+    if (!seen.has(fallback) && existsSync(fallback)) {
+      seen.set(fallback, { id: fallback, name: nameOf(fallback), path: fallback })
     }
     return { workspaces: [...seen.values()].sort((a, b) => a.name.localeCompare(b.name)) }
   })
@@ -309,18 +320,22 @@ export function registerBuiltinOps(
   op('session.delete', (payload) => {
     const sessionId = String(payload.sessionId ?? '')
     if (!sessionId) throw new HttpError('bad-request', '缺 sessionId')
+
+    // Cancel owned runs before deleting the row. AbortSignal listeners in the
+    // questions seam settle pending approvals synchronously; deleting first
+    // would make that final event race against the deleted-session guard.
+    for (const [runId, owner] of runSessions) {
+      if (owner !== sessionId) continue
+      registry.runs.get(runId)?.abort({ source: 'session-delete' })
+      registry.runs.delete(runId)
+      runSessions.delete(runId)
+    }
+
     let result
     try {
       result = session().delete(sessionId)
     } catch (err) {
       throw new HttpError('not-found', (err as Error).message, 404)
-    }
-    // 先删库再取消，同一同步调用里不会插入新事件；普通 append 也无法复活已删会话。
-    for (const [runId, owner] of runSessions) {
-      if (owner !== sessionId) continue
-      registry.runs.get(runId)?.abort()
-      registry.runs.delete(runId)
-      runSessions.delete(runId)
     }
     return result
   })
@@ -510,11 +525,18 @@ export function registerBuiltinOps(
           })
           if (!ended) {
             const reason = ctrl.signal.aborted ? 'aborted' : (doneReason ?? 'error')
+            const abortedReason = ctrl.signal.reason as { source?: unknown; detail?: unknown; message?: unknown } | undefined
             session().append(sessionId, 'turn/ended', {
               runId,
               reason,
               ...(runError === undefined ? {} : { error: runError }),
               ...(runCode === undefined ? {} : { code: runCode }),
+              ...(typeof abortedReason?.source === 'string' && abortedReason.source ? { abortSource: abortedReason.source } : {}),
+              ...(typeof abortedReason?.detail === 'string' && abortedReason.detail
+                ? { abortDetail: abortedReason.detail }
+                : typeof abortedReason?.message === 'string' && abortedReason.message
+                  ? { abortDetail: abortedReason.message }
+                  : {}),
             })
           }
         } catch {
@@ -532,7 +554,13 @@ export function registerBuiltinOps(
     const runId = String(payload.runId ?? '')
     const ctrl = registry.runs.get(runId)
     if (!ctrl) throw new HttpError('aborted', `run ${runId} 不存在或已结束`, 409)
-    ctrl.abort()
+    const source = typeof payload.source === 'string' && payload.source.trim()
+      ? payload.source.trim()
+      : 'user'
+    const detail = typeof payload.detail === 'string' && payload.detail.trim()
+      ? payload.detail.trim()
+      : undefined
+    ctrl.abort({ source, ...(detail ? { detail } : {}) })
     return { ok: true }
   })
 

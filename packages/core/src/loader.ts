@@ -15,6 +15,14 @@ import { pathToFileURL } from 'node:url'
 import { parse } from 'yaml'
 
 import { type Ctx, type Disposer } from './context.ts'
+import {
+  describeReplace,
+  keyOf,
+  overridesOf,
+  parseReplaces,
+  type ReplaceDecl,
+  type ReplaceParseResult,
+} from './replaces.ts'
 import { type ClientFace, StatusGraph } from './status.ts'
 
 export interface PatchRow {
@@ -40,6 +48,17 @@ export interface LoadResult {
   graph: StatusGraph
 }
 
+export interface LoadOptions {
+  /**
+   * 用户已经确认过的替换批准。
+   * 键 = 包名 (`row.name`) 或行 id (`row.id`)，值 = 已批准的替换键 (`kind:target`)。
+   *
+   * 没在这里出现的声明一律不生效: 装载顺序**永远不携带"谁覆盖谁"的语义**，
+   * 顶替必须先声明、再由用户确认。缺批准的那一行按 failed 处理并出队。
+   */
+  approvals?: Record<string, string[]>
+}
+
 interface PluginModule {
   apply(ctx: Ctx, config: Record<string, unknown>): void | Disposer | Promise<void | Disposer>
   inject?: string[]
@@ -47,16 +66,28 @@ interface PluginModule {
 }
 
 /** 读一份 patch 文件并逐行装载。失败不抛出, 全部记进状态图 */
-export async function loadPatch(ctx: Ctx, graph: StatusGraph, file: string): Promise<MountedRow[]> {
-  return loadPatches(ctx, graph, [file])
+export async function loadPatch(
+  ctx: Ctx,
+  graph: StatusGraph,
+  file: string,
+  options: LoadOptions = {},
+): Promise<MountedRow[]> {
+  return loadPatches(ctx, graph, [file], options)
 }
 
 /**
  * 一次解析多份清单。**所有行进入同一个依赖队列**，所以后面的清单可以提供
  * 前面清单等待的能力；每行仍用自己的清单路径解析包名，不改变裸包解析边界。
  */
-export async function loadPatches(ctx: Ctx, graph: StatusGraph, files: string[]): Promise<MountedRow[]> {
+export async function loadPatches(
+  ctx: Ctx,
+  graph: StatusGraph,
+  files: string[],
+  options: LoadOptions = {},
+): Promise<MountedRow[]> {
   const mounted: MountedRow[] = []
+  const registry = overridesOf(ctx)
+  const approvals = options.approvals ?? {}
 
   /** 已经 import 过、等着装的行。依赖要等别的行装完才有, 所以不能当场决定 */
   interface Ready {
@@ -65,6 +96,8 @@ export async function loadPatches(ctx: Ctx, graph: StatusGraph, files: string[])
     specifier: string
     client?: ClientFace
     inject: string[]
+    /** 这一行在 package.json 里声明要顶替的资源。没有声明 = 不许顶替任何东西 */
+    decls: ReplaceDecl[]
   }
 
   // 第一遍: 登记 + import + 读前端面, **不装载**。
@@ -109,7 +142,78 @@ export async function loadPatches(ctx: Ctx, graph: StatusGraph, files: string[])
         specifier,
         ...(client ? { client } : {}),
         inject: mod.inject ?? [],
+        decls: [],
       })
+    }
+  }
+
+  // 1.5 替换声明: 读声明 → 必须全部获用户批准 → 整包顶替 → 同一个资源键只能有一个顶替者。
+  // 这一段**在装载之前**跑完, 因为"谁被顶掉"必须先定下来, 不能边装边改。
+  const declared: Ready[] = []
+  for (const item of queue) {
+    const { decls, errors } = await readPackageReplaces(item.specifier)
+    if (errors.length) {
+      graph.failed(item.row.id, `meng.replaces 声明非法: ${errors.join('; ')}`)
+      continue
+    }
+    item.decls = decls
+    declared.push(item)
+  }
+
+  const granted: Ready[] = []
+  for (const item of declared) {
+    const allowed = new Set(approvals[item.row.name ?? ''] ?? approvals[item.row.id] ?? [])
+    const unapproved = item.decls.filter((decl) => !allowed.has(keyOf(decl)))
+    if (unapproved.length) {
+      graph.failed(item.row.id, `声明替换但未获用户确认: ${unapproved.map(describeReplace).join('、')}`)
+      continue
+    }
+    const self = item.decls.find(
+      (decl) => decl.kind === 'plugin' && (decl.target === item.row.id || decl.target === item.row.name),
+    )
+    if (self) {
+      graph.failed(item.row.id, `不能声明顶替自己: ${describeReplace(self)}`)
+      continue
+    }
+    granted.push(item)
+  }
+
+  // 整包顶替: 目标行这次不装载, 状态图里留下"被谁顶掉"。
+  const shadowedBy = new Map<string, { by: string; reason?: string }>()
+  for (const item of granted) {
+    for (const decl of item.decls) {
+      if (decl.kind !== 'plugin') continue
+      shadowedBy.set(decl.target, { by: item.row.id, ...(decl.reason ? { reason: decl.reason } : {}) })
+    }
+  }
+
+  const survivors: Ready[] = []
+  for (const item of granted) {
+    const hit = shadowedBy.get(item.row.id) ?? (item.row.name ? shadowedBy.get(item.row.name) : undefined)
+    if (hit) {
+      graph.shadowed(item.row.id, hit.by, hit.reason)
+      continue
+    }
+    survivors.push(item)
+  }
+
+  // 同一个资源键被两行同时声明 = 冲突。后声明的那一行失败, 不猜谁赢。
+  const claimed = new Map<string, string>()
+  const mountable: Ready[] = []
+  for (const item of survivors) {
+    const clash = item.decls.find((decl) => claimed.has(keyOf(decl)))
+    if (clash) {
+      graph.failed(item.row.id, `替换 ${keyOf(clash)} 已被 ${claimed.get(keyOf(clash))} 声明`)
+      continue
+    }
+    for (const decl of item.decls) claimed.set(keyOf(decl), item.row.id)
+    mountable.push(item)
+  }
+
+  // 批准先进注册表, 之后 tools / prompt / ctx.set 才认"这一行可以顶替"。
+  if (registry) {
+    for (const item of mountable) {
+      for (const decl of item.decls) registry.approve(keyOf(decl), item.row.id, decl.reason)
     }
   }
 
@@ -117,7 +221,7 @@ export async function loadPatches(ctx: Ctx, graph: StatusGraph, files: string[])
   //
   // 不是先排拓扑序再装: 依赖不是清单里写死的边, 而是"ctx 上有没有这个能力面",
   // 插件可以在 apply 里注册任何名字 (甚至注册别人等着的名字)。所以只能边装边看。
-  let remaining = queue
+  let remaining = mountable
   while (remaining.length) {
     const deferred: Ready[] = []
     let progressed = false
@@ -151,9 +255,17 @@ async function mountOne(
   ctx: Ctx,
   graph: StatusGraph,
   mounted: MountedRow[],
-  item: { row: PatchRow; mod: PluginModule; specifier: string; client?: ClientFace; inject: string[] },
+  item: {
+    row: PatchRow
+    mod: PluginModule
+    specifier: string
+    client?: ClientFace
+    inject: string[]
+    decls: ReplaceDecl[]
+  },
 ): Promise<boolean> {
   const { row, mod, specifier, client, inject } = item
+  const registry = overridesOf(ctx)
   graph.loading(row.id)
   const mark = ctx.checkpoint()
   try {
@@ -162,10 +274,18 @@ async function mountOne(
     // 装进子作用域的话, 插件注册的能力面/监听器只有它自己看得见,
     // 兄弟插件会报"依赖缺失", 拦截器也永远收不到事件 ——
     // 这是"插件作用域"最容易做错的一处, 第一次跑就在这里翻车了。
-    const off = await mod.apply(ctx, config)
-    if (typeof off === 'function') ctx.effect(() => off)
+    // beginMount 让注册表知道"现在是谁在装": 只有被批准的那一行能顶替别人。
+    registry?.beginMount(row.id)
+    try {
+      const off = await mod.apply(ctx, config)
+      if (typeof off === 'function') ctx.effect(() => off)
+    } finally {
+      registry?.endMount()
+    }
     mounted.push({ id: row.id, name: row.name ?? row.id, specifier, mark })
     graph.active(row.id, inject, client)
+    // 记下这一行真正提供了哪些单一所有者资源, 给安装期冲突检测和调试面板用。
+    graph.provides(row.id, registry?.providesOf(row.id) ?? [])
     return true
   } catch (err) {
     // apply 中途失败必须回滚它已经注册的东西, 否则留下半个插件
@@ -274,26 +394,42 @@ export function evalExpr(value: string): unknown {
   }
 }
 
-/**
- * 前端面从哪来 —— 两条来源, 清单覆盖包自述:
- *
- *   1. 包自己的 `package.json` 的 `meng.client`（主要来源）
- *   2. 清单行的 `client:` 段（部署侧覆盖, 可选）
- *
- * 为什么不从模块的 `export const client` 读: 前端插件的入口是**产物**
- * （`@meng/plugin-demo-ui` 的 main 指向 `client-entry.tsx`, 里面直接用
- * `__MENG_LOADER__`）。为了问一句"你有没有前端面"就去执行前端代码,
- * 在 node 里必然炸。dsh 把 `dsh.client` 放 package.json 就是这个理由 ——
- * **自述信息必须能在不执行代码的前提下读到**。
- *
- * 为什么清单能覆盖: 托管版可能不想把某个插件下发到移动端, 那是部署决策,
- * 不该去改别人的包
- */
+/** package.json 自述前端入口；部署清单可覆盖。不要执行前端代码来判断 client 面。 */
 async function clientFaceOf(specifier: string, override?: ClientFace): Promise<ClientFace | undefined> {
   const declared = await readPackageClient(specifier)
   if (!declared) return override
   if (!override) return declared
   return { ...declared, ...override }
+}
+
+/**
+ * 读包自己声明的 `meng.replaces`。
+ *
+ * 与 readPackageClient 同一套"往上找最近 package.json"的规则: 找到的第一个
+ * package.json 决定这一行属于哪个包, 再往上借就等于替别人声明了。
+ */
+async function readPackageReplaces(specifier: string): Promise<ReplaceParseResult> {
+  // 裸包名 = 解析没成功, 包在别处。认了, 当它没声明
+  if (!isAbsolute(specifier)) return { decls: [], errors: [] }
+  let dir = dirname(specifier)
+  for (let i = 0; i < 4; i++) {
+    let raw: string
+    try {
+      raw = await readFile(join(dir, 'package.json'), 'utf8')
+    } catch {
+      const up = dirname(dir)
+      if (up === dir) break
+      dir = up
+      continue
+    }
+    try {
+      const pkg = JSON.parse(raw) as { meng?: { replaces?: unknown } }
+      return parseReplaces(pkg.meng?.replaces)
+    } catch (err) {
+      return { decls: [], errors: [`${join(dir, 'package.json')} 无法解析: ${errorText(err)}`] }
+    }
+  }
+  return { decls: [], errors: [] }
 }
 
 async function readPackageClient(specifier: string): Promise<ClientFace | undefined> {

@@ -1,0 +1,228 @@
+/* 插件侧栏三件套的样式。规范见 docs/14-plugin-panel-design.md。
+ *
+ * 这份 CSS 是「不像后台管理页」的**执行点**。四条硬规矩:
+ *   1. 不画外框 —— 容器层级靠对齐与留白。
+ *   2. 行与行之间靠留白, hover 才出现一层极淡底色。
+ *   3. 状态用点, 不用文字标签。
+ *   4. 颜色只引用 --meng-alias-*, 结构只引用 --meng-specific-*。
+ */
+
+/* ── PanelShell ── */
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  /* 不设 border: 右栏本身是实心轨道, 里面再套盒子就是后台管理页的签名形状。 */
+  background: transparent;
+  color: var(--meng-alias-fg-primary);
+  font-size: var(--meng-specific-text-sm);
+}
+
+/* 面板之间靠一条发丝线分隔, 不靠各自的边框。 */
+.head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--meng-specific-space-2);
+  min-height: 34px;
+  padding: var(--meng-specific-space-2) var(--meng-specific-space-3) var(--meng-specific-space-1);
+}
+
+.title {
+  margin: 0;
+  color: var(--meng-alias-fg-primary);
+  font-size: var(--meng-specific-text-sm);
+  font-weight: var(--meng-specific-weight-medium);
+  letter-spacing: 0.01em;
+}
+
+/* 摘要用等宽: 刷新时数字位置不跳。 */
+.summary {
+  color: var(--meng-alias-fg-muted);
+  font-family: var(--meng-specific-font-mono);
+  font-size: var(--meng-specific-text-xs);
+}
+
+.tone-warning {
+  color: var(--meng-alias-warning);
+}
+
+.tone-danger {
+  color: var(--meng-alias-danger);
+}
+
+.headActions {
+  display: flex;
+  align-items: center;
+  gap: var(--meng-specific-space-1);
+  margin-left: auto;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  padding: 0 var(--meng-specific-space-2) var(--meng-specific-space-3);
+}
+
+.foot {
+  flex: none;
+  padding: var(--meng-specific-space-2) var(--meng-specific-space-3);
+  color: var(--meng-alias-fg-muted);
+  font-size: var(--meng-specific-text-xs);
+}
+
+/* ── PanelGroup ── */
+
+.group + .group {
+  margin-top: var(--meng-specific-space-4);
+}
+
+.groupHead {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meng-specific-space-2);
+  padding: 0 var(--meng-specific-space-2) var(--meng-specific-space-1);
+}
+
+/* 组标题像 macOS 的分组表头: 小、弱、字距放宽。 */
+.groupLabel {
+  color: var(--meng-alias-fg-muted);
+  font-size: var(--meng-specific-text-xs);
+  font-weight: var(--meng-specific-weight-medium);
+  letter-spacing: 0.06em;
+}
+
+.groupCount {
+  color: var(--meng-alias-fg-disabled);
+  font-family: var(--meng-specific-font-mono);
+  font-size: var(--meng-specific-text-xs);
+}
+
+.groupBody {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── PanelRow ── */
+
+.row {
+  border-radius: var(--meng-specific-radius-md);
+}
+
+/* 行与行之间**没有边框**。分隔靠下面的次级行的留白。 */
+.rowMain {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--meng-specific-space-2);
+  width: 100%;
+  padding: var(--meng-specific-space-1) var(--meng-specific-space-2);
+  border: 0;
+  border-radius: var(--meng-specific-radius-md);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rowMain:hover {
+  background: var(--meng-alias-bg-hover);
+}
+
+.rowMain:focus-visible {
+  outline: 2px solid var(--meng-alias-focus-ring);
+  outline-offset: -2px;
+}
+
+.rowText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+/* 第一眼是给人读的名字。 */
+.rowLabel {
+  overflow: hidden;
+  color: var(--meng-alias-fg-primary);
+  font-size: var(--meng-specific-text-sm);
+  font-weight: var(--meng-specific-weight-normal);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 技术 id 降级到次级行: 更小、更淡。 */
+.rowSecondary {
+  overflow: hidden;
+  color: var(--meng-alias-fg-muted);
+  font-family: var(--meng-specific-font-mono);
+  font-size: var(--meng-specific-text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowMeta {
+  flex: none;
+  align-self: center;
+  color: var(--meng-alias-fg-muted);
+  font-size: var(--meng-specific-text-xs);
+}
+
+/* 状态点: 6px, 无光晕。 */
+.dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: var(--meng-specific-radius-full);
+  background: var(--meng-alias-fg-disabled);
+}
+
+.dot-live {
+  background: var(--meng-alias-live);
+}
+
+.dot-warning {
+  background: var(--meng-alias-warning);
+}
+
+.dot-danger {
+  background: var(--meng-alias-danger);
+}
+
+.dot-idle {
+  background: var(--meng-alias-fg-disabled);
+}
+
+/* 只有「真的在动」的才脉冲 (loading)。active 是稳态, 不闪。 */
+.dot[data-pulse] {
+  animation: panel-pulse 1.6s var(--meng-specific-ease) infinite;
+}
+
+@keyframes panel-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* 详情: 默认折叠, 展开时才占空间。 */
+.rowDetail {
+  padding: var(--meng-specific-space-1) var(--meng-specific-space-2) var(--meng-specific-space-2)
+    calc(var(--meng-specific-space-2) * 2 + 6px);
+  color: var(--meng-alias-fg-secondary);
+  font-size: var(--meng-specific-text-xs);
+  line-height: 1.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot[data-pulse] {
+    animation: none;
+  }
+}

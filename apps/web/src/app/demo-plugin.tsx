@@ -11,7 +11,7 @@
  */
 
 import type { PluginRuntime } from '@meng/modules'
-import { Badge, IconButton, Tooltip } from '@meng/ui'
+import { Badge, IconButton, PanelGroup, PanelRow, PanelShell, Tooltip } from '@meng/ui'
 
 import { CopyIcon, MoreIcon, SearchIcon, ShareIcon } from './icons.tsx'
 
@@ -108,6 +108,42 @@ function LiveStatus() {
       />
       demo.usage 在线
     </span>
+  )
+}
+
+/**
+ * 右侧栏标签页的内容 (座位 `sidebar.right.pane.tab`)。
+ *
+ * 它同时是**规范的可执行样例** (docs/14): 用 `@meng/ui` 的三件套, 不自己画边框卡片。
+ * 于是这个面板和宿主内置的插件状态面板长得一样 —— 这正是"所有插件自动复用"的意思:
+ * 插件不写任何 CSS, 只声明内容, 外观就自动合规。
+ *
+ * 标签名走 `meta.label` —— 没有它, 标签会退回等宽的 pluginId, 那是最后手段。
+ */
+function UsageTab({ messageCount = 0, toolCount = 0 }: FooterProps) {
+  return (
+    <PanelShell title="会话统计" summary={`${messageCount} 条消息`}>
+      <PanelGroup label="本会话" count={2}>
+        <PanelRow status="live" label="消息数" secondary={`${messageCount} 条`} />
+        <PanelRow status="live" label="工具调用" secondary={`${toolCount} 次`} />
+      </PanelGroup>
+    </PanelShell>
+  )
+}
+
+/**
+ * 第二个标签页 —— 用来让**多标签**这条路径真的被跑到。
+ *
+ * 一个插件可以往同一个 list 型 slot 注册多个组件, 于是它贡献多个标签页。
+ * 这条路径以前会撞 React key (标签身份原本只用 pluginId), 现在用合成 id。
+ */
+function IndexTab() {
+  return (
+    <PanelShell title="索引" summary="待建">
+      <PanelGroup label="索引任务" count={1}>
+        <PanelRow status="idle" label="还没有索引任务" secondary="运行一次索引后会出现在这里" />
+      </PanelGroup>
+    </PanelShell>
   )
 }
 
@@ -248,10 +284,32 @@ export const demoRuntime: PluginRuntime = {
       slots.register(DEMO_PLUGIN_ID, { name, order: 0, component }),
     )
 
+    /**
+     * 右侧栏标签页。`meta.label` 是标签上显示的文字 ——
+     * 没有它, 标签会退回等宽的 pluginId (那不是标题, 是调试信息)。
+     *
+     * 同一个插件注册两次 = 它贡献**两个标签页**。这条路径会被跑到:
+     * 标签身份不能只用 pluginId (会撞 React key), 所以渲染层用合成 id。
+     */
+    const offRightTab = slots.register(DEMO_PLUGIN_ID, {
+      name: 'sidebar.right.pane.tab',
+      order: 10,
+      component: UsageTab,
+      meta: { label: '会话统计', group: '插件', origin: 'local' },
+    })
+    const offRightTab2 = slots.register(DEMO_PLUGIN_ID, {
+      name: 'sidebar.right.pane.tab',
+      order: 20,
+      component: IndexTab,
+      meta: { label: '索引', group: '插件', origin: 'local' },
+    })
+
     return () => {
       offFooter()
       offAction()
       offApproval()
+      offRightTab()
+      offRightTab2()
       for (const off of offAddons) off()
     }
   },

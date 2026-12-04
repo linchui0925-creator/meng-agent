@@ -1,0 +1,50 @@
+/*
+ * 全局动效兜底。
+ *
+ * 三条, 都是「不改任何组件就能生效」的那种:
+ *
+ *   1. overscroll-behavior: none —— 页面到头之后不再把滚动交给外壳。
+ *      嵌在桌面壳 / WebView 里时, 这一条能挡掉「滚到顶整个界面被拽下去一截」。
+ *
+ *   2. 减动效: 系统偏好 **或** 页面开关 (prefs.motion === 'reduced', 由宿主写到
+ *      <html data-motion="reduced">) 任一为真, 全站动画压到 0.01ms。
+ *      关键是 **delay 也要归零**: 只压 duration 的话, 带 delay 的入场动画会永远
+ *      停在半透明那一帧上 —— 那不是「减动效」, 那是「界面坏了」。
+ *
+ *   3. 数字等宽: 状态岛、上下文环、任务条上的读数每帧都在变, 不等宽会左右抖。
+ *
+ * 这个文件不走 *.module.css 的 token 检查 (它没有颜色), 但仍然只用变量。
+ */
+
+html {
+  overscroll-behavior: none;
+}
+
+body {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+[data-motion='reduced'],
+[data-motion='reduced'] *,
+[data-motion='reduced'] *::before,
+[data-motion='reduced'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}

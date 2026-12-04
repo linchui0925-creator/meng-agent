@@ -5,7 +5,7 @@
   "type": "module",
   "main": "./src/boot.ts",
   "scripts": {
-    "test": "node --experimental-strip-types test/profile-peer.ts"
+    "test": "node --experimental-strip-types test/profile-peer.ts && node --experimental-strip-types test/default-workspace.ts"
   },
   "exports": {
     ".": "./src/boot.ts",

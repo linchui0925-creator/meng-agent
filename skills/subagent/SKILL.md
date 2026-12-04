@@ -1,32 +1,31 @@
 ---
 name: subagent
-description: 何时拆分独立子任务，以及 subagent 与 Ralph 的正确用法
+description: When to delegate isolated work and how to use subagent versus Ralph.
 allowed-tools:
   - skill
   - read
-  - read_many
   - grep
   - glob
   - subagent
   - ask_user_question
 ---
-# 子智能体
+# Subagents
 
-## 适合委派
-- 目标边界清楚、可以单独验收。
-- 与主任务只共享工作区，不需要父会话的连续推理。
-- 调研、独立模块、并行验证等可并行工作。
+## Good delegation candidates
+- The objective has clear boundaries and can be verified independently.
+- The work shares only the workspace with the main task and does not need the parent's continuous reasoning.
+- Research, isolated modules, and independent verification can run in parallel.
 
-## 不适合委派
-- 需要继承当前对话细节。
-- 几个步骤强依赖上一工具的细微结果。
-- 目标本身还没定义清楚。
+## Poor delegation candidates
+- The work needs details from the current conversation.
+- Several steps depend on subtle results from the immediately preceding tool call.
+- The objective itself is not defined yet.
 
-## 调用要求
-给子智能体的 objective 必须包含：目标、允许改动范围、验收标准、需要回报的证据。
-不要写“按刚才那样”；子智能体没有父对话。
+## Delegation contract
+Every subagent objective must include: the goal, allowed write scope, acceptance criteria, and evidence to return.
+Do not write "do what we discussed"; the subagent cannot see the parent conversation.
 
 ## Ralph
-- 只有用户明确要求 Ralph 或全新智能体迭代执行才用。
-- Ralph 每轮启动全新子智能体；工作区是唯一跨轮记忆。
-- 子智能体自报完成不等于独立验收，父级仍要检查测试和文件。
+- Use Ralph only when the user explicitly requests Ralph or a fresh-agent iterative run.
+- Ralph starts a new subagent for every round; the workspace is the only cross-round memory.
+- A subagent's self-reported completion is not independent acceptance. The parent must still check tests and files.

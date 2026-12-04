@@ -15,7 +15,12 @@ const SLOTS = new Set([
   'sidebar.footer',
   'sidebar.nav',
   'sidebar.utility',
+  'sidebar.panellist',
   'plugin.view',
+  'main',
+  'sidebar.right.pane.tab',
+  'conversation.decorations',
+  'shell.overlay',
   'home.actions',
   'right.panel',
   'conversation.actions',
@@ -46,14 +51,17 @@ export function scaffoldPlugin(options: ScaffoldOptions): ScaffoldResult {
   const source = options.source ? resolve(options.source) : undefined
   if (source && !existsSync(source)) throw new Error(`外部源码不存在: ${source}`)
 
-  const templateName = kind === 'frontend' && slot === 'sidebar.utility' && uiMode === 'feature' ? 'frontend-feature' : kind
+  const featureTemplate = kind === 'fullstack' ? 'fullstack-feature' : 'frontend-feature'
+  const templateName = (kind === 'frontend' || kind === 'fullstack') && slot === 'sidebar.panellist' && uiMode === 'feature'
+    ? featureTemplate
+    : kind
   const template = fileURLToPath(new URL(`../templates/${templateName}/`, import.meta.url))
   const values: Record<string, string> = {
     id,
     packageName,
     kind,
-    description: options.description?.trim() || `${id} 梦插件`,
-    descriptionJson: JSON.stringify(options.description?.trim() || `${id} 梦插件`),
+    description: options.description?.trim() || `${id} Dream plugin`,
+    descriptionJson: JSON.stringify(options.description?.trim() || `${id} Dream plugin`),
     toolName: `${id}_echo`,
     slot,
     slotLabelJson: JSON.stringify(slotLabel),

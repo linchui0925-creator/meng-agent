@@ -837,7 +837,7 @@ export class McpAdapter implements ProjectAdapter {
         const name = toolName(tool.name)
         this.disposers.push(service.register({
           name,
-          description: tool.description || `MCP 工具 ${tool.name}`,
+          description: tool.description || `MCP tool ${tool.name}`,
           parameters: tool.inputSchema ?? { type: 'object', properties: {}, additionalProperties: false },
           handler: async (args, _ctx, call) => {
             try {
@@ -857,13 +857,13 @@ export class McpAdapter implements ProjectAdapter {
       if (this.capabilities.resources) {
         this.disposers.push(service.register({
           name: `${prefix}_resources_list`,
-          description: '列出 MCP resources',
+          description: 'List MCP resources',
           parameters: { type: 'object', properties: {}, additionalProperties: false },
           handler: async (_args, _ctx, call) => this.mcpCall('resources/list', {}, call?.signal),
         }))
         this.disposers.push(service.register({
           name: `${prefix}_resource_read`,
-          description: '读取 MCP resource',
+          description: 'Read an MCP resource',
           parameters: { type: 'object', properties: { uri: { type: 'string' } }, required: ['uri'], additionalProperties: false },
           handler: async (args, _ctx, call) => this.mcpCall('resources/read', { uri: String(args.uri ?? '') }, call?.signal),
         }))
@@ -871,13 +871,13 @@ export class McpAdapter implements ProjectAdapter {
       if (this.capabilities.prompts) {
         this.disposers.push(service.register({
           name: `${prefix}_prompts_list`,
-          description: '列出 MCP prompts',
+          description: 'List MCP prompts',
           parameters: { type: 'object', properties: {}, additionalProperties: false },
           handler: async (_args, _ctx, call) => this.mcpCall('prompts/list', {}, call?.signal),
         }))
         this.disposers.push(service.register({
           name: `${prefix}_prompt_get`,
-          description: '获取 MCP prompt',
+          description: 'Get an MCP prompt',
           parameters: {
             type: 'object',
             properties: { name: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } },

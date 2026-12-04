@@ -14,7 +14,16 @@ const require = createRequire(import.meta.url)
 export async function buildPlugin(directory: string): Promise<BuildResult> {
   const dir = resolve(directory)
   assertValid(dir, false)
-  const linked = ['@meng/core', '@meng/ui'].flatMap((id) => linkHostDependencyIfMissing(dir, id))
+  const hostDependencies = [
+    '@meng/core',
+    '@meng/ui',
+    '@meng/modules',
+    '@types/node',
+    '@types/react',
+    'react',
+    'react-dom',
+  ]
+  const linked = hostDependencies.flatMap((id) => linkHostDependencyIfMissing(dir, id))
   try {
     await exec(process.execPath, [require.resolve('typescript/lib/tsc.js'), '-p', join(dir, 'tsconfig.json')], {
       cwd: dir,
@@ -76,34 +85,39 @@ async function importLocal<T>(id: string): Promise<T> {
   return import(pathToFileURL(resolveBuildDependency(id)).href) as Promise<T>
 }
 
-function resolveBuildDependency(id: string): string {
+function resolvePackage(req: NodeRequire, id: string): string | undefined {
   try {
-    return require.resolve(id)
-  } catch (original) {
-    let dir = import.meta.dirname
-    while (true) {
-      if (existsSync(join(dir, 'pnpm-workspace.yaml'))) {
-        const web = createRequire(join(dir, 'apps/web/package.json'))
-        try {
-          return web.resolve(id)
-        } catch {
-          break
-        }
-      }
-      const parent = dirname(dir)
-      if (parent === dir) break
-      dir = parent
+    return req.resolve(id)
+  } catch {
+    try {
+      return req.resolve(`${id}/package.json`)
+    } catch {
+      return undefined
     }
-    throw original
   }
+}
+
+function resolveBuildDependency(id: string): string {
+  const own = resolvePackage(require, id)
+  if (own) return own
+  let dir = import.meta.dirname
+  while (true) {
+    if (existsSync(join(dir, 'pnpm-workspace.yaml'))) {
+      const web = createRequire(join(dir, 'apps/web/package.json'))
+      const found = resolvePackage(web, id)
+      if (found) return found
+      break
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  throw new Error(`找不到宿主依赖: ${id}`)
 }
 
 function linkHostDependencyIfMissing(dir: string, id: string): Array<() => void> {
   const targetRequire = createRequire(join(dir, 'package.json'))
-  try {
-    targetRequire.resolve(id)
-    return []
-  } catch {}
+  if (resolvePackage(targetRequire, id)) return []
   let entry = resolveBuildDependency(id)
   while (!existsSync(join(entry, 'package.json'))) {
     const parent = dirname(entry)

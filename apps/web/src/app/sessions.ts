@@ -163,6 +163,46 @@ export async function listSessions(transport: Transport): Promise<SessionSummary
   }
 }
 
+/**
+ * 刷新恢复用的“上次打开的真实会话”。
+ *
+ * 只记会话 id，不复制任何消息。恢复失败（例如会话已被删除）时由 App 清掉，
+ * 不能让一个失效 id 把每次刷新都带进同一个错误页。
+ */
+export const ACTIVE_SESSION_KEY = 'meng.activeSessionId'
+
+export function normalizeActiveSessionId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw.trim()
+  return normalized === '' ? undefined : normalized
+}
+
+export function readActiveSessionId(): string | undefined {
+  try {
+    return normalizeActiveSessionId(localStorage.getItem(ACTIVE_SESSION_KEY))
+  } catch {
+    return undefined
+  }
+}
+
+export function writeActiveSessionId(sessionId: string): void {
+  const normalized = normalizeActiveSessionId(sessionId)
+  if (normalized === undefined) return
+  try {
+    localStorage.setItem(ACTIVE_SESSION_KEY, normalized)
+  } catch {
+    // 隐私模式或存储已满不影响当前页面使用。
+  }
+}
+
+export function clearActiveSessionId(): void {
+  try {
+    localStorage.removeItem(ACTIVE_SESSION_KEY)
+  } catch {
+    // 没有存储权限时不需要额外处理。
+  }
+}
+
 /** 归档只是本机视图状态：不从后端删会话，也不改变会话内容。 */
 export const ARCHIVED_SESSIONS_KEY = 'meng.archivedSessions'
 

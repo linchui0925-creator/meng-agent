@@ -22,6 +22,10 @@
     "plugins/screen-ambient/src/**/*.tsx",
     "plugins/prompt-docs/src/**/*.ts",
     "plugins/prompt-docs/src/**/*.tsx",
+    // 插件中心面板: 之前没进任何一份 tsconfig, 写错标识符也能 "0 错" 通过。
+    // .d.ts 要一起带上, 否则 `market.css?inline` 找不到类型。
+    "plugins/plugin-studio/src/**/*.tsx",
+    "plugins/plugin-studio/src/**/*.d.ts",
     "packages/core/src/**/*.ts",
     "packages/modules/src/**/*.ts",
     "packages/shell/src/**/*.ts",

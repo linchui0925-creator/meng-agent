@@ -6,6 +6,8 @@
  * adapter 实现 Ctx, 所以我们既能复用 dsh 生态, 又不会被它的隐喻锁死。
  */
 
+import { attachOverrides, createOverrideRegistry, replaceKey } from './replaces.ts'
+
 export type Disposer = () => void | Promise<void>
 
 export type Handler = (...args: any[]) => any
@@ -62,6 +64,8 @@ const MISSING = Symbol('missing')
 
 export function createContext(id = 'root', parent: Ctx | null = null): Ctx {
   const services = new Map<string, unknown>()
+  /** 替换注册表: 谁在装、哪些顶替被用户批准过、谁被谁顶掉了 */
+  const overrides = createOverrideRegistry()
   const entries: Entry[] = []
   const disposers: Disposer[] = []
   let seq = 0
@@ -76,10 +80,21 @@ export function createContext(id = 'root', parent: Ctx | null = null): Ctx {
     },
 
     set<T>(name: string, value: T): Disposer {
-      if (services.has(name) && services.get(name) !== value) {
+      const key = replaceKey('capability', name)
+      const by = overrides.current()
+      const previous = services.get(name)
+      // 顶替前先记住原主是谁: 卸载时要把位置还给它, 不是把能力面删掉
+      const previousOwner = overrides.providerOf(key)
+      const occupied = services.has(name) && previous !== value
+      if (occupied && !overrides.isApprovedFor(key, by)) {
+        // 没声明 + 没批准就不许顶: 装载顺序不携带"谁覆盖谁"的语义
         throw new Error(`能力面 ${name} 已被占用 (作用域 ${id})`)
       }
+      if (occupied) {
+        overrides.recordShadow({ key, kind: 'capability', target: name, by: by ?? 'unknown' })
+      }
       services.set(name, value)
+      overrides.recordProvide(key, by)
       // 后加载的插件可以监听这个事件，把 op / 路由挂到后来才出现的能力面上。
       // 典型场景：kit 层的工具插件先加载，server 层的 web 能力后注册。
       ctx.emit('capability/registered', name, value)
@@ -87,7 +102,15 @@ export function createContext(id = 'root', parent: Ctx | null = null): Ctx {
       // 否则重装会撞"已被占用", 直接死在第二次装载上 (这个坑 Python 版踩过)
       const off: Disposer = () => {
         if (services.get(name) !== value) return
+        if (occupied) {
+          // 顶替方卸载 = 把位置还给原主, 不是把能力面删掉
+          services.set(name, previous)
+          overrides.restoreProvide(key, previousOwner)
+          ctx.emit('capability/registered', name, previous)
+          return
+        }
         services.delete(name)
+        overrides.dropProvide(key)
         ctx.emit('capability/unregistered', name, value)
       }
       disposers.push(off)
@@ -156,6 +179,7 @@ export function createContext(id = 'root', parent: Ctx | null = null): Ctx {
 
   // 让子 scope 能看到父级监听器
   ;(ctx as any).__collect = collect
+  attachOverrides(ctx, overrides)
 
   return ctx
 }

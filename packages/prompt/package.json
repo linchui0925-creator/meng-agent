@@ -2,6 +2,9 @@
   "name": "@meng/prompt",
   "version": "0.0.0",
   "private": true,
+  "scripts": {
+    "test": "node --experimental-strip-types test/runtime.ts"
+  },
   "type": "module",
   "main": "./src/index.ts",
   "dependencies": {

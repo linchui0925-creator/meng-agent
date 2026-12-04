@@ -31,7 +31,7 @@ import {
   type JobService,
   type JobSnapshot,
 } from '@meng/jobs'
-import type { PromptService } from '@meng/prompt'
+import { hasAvailableTool, type PromptService } from '@meng/prompt'
 import type { SessionService } from '@meng/session'
 import type { ToolDef, ToolResult, ToolService } from '@meng/tools'
 
@@ -119,16 +119,15 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
         prompt.section({
           id: 'tool:jobs',
           order: 106,
-          render: () =>
-            [
-              '你可以把长命令放到后台跑 (bash 的 run_in_background), 拿到一个 job_id。',
-              '规则:',
-              '- 记住你起的每个 job_id。别为了等它而 sleep 或空转 —— 去干下一件独立的事。',
-              '- 它跑完时你会收到一条 [后台任务 ... 已结束] 的消息。不要主动去猜它是否结束。',
-              '- 后台任务必须把 stdout/stderr 留在管道里，不要重定向到文件；否则用户和 job_output 都看不到过程。',
-              '- 给用户最终答复之前, 用 job_output 把还相关的任务收一遍 (只有真的被它挡住时才 wait)。',
-              '- 不再需要的任务用 job_kill 停掉, 别让它白跑。',
-            ].join('\n'),
+          render: (_ctx, input) => hasAvailableTool(input, ['job_output', 'job_list', 'job_kill'])
+            ? [
+                'Background jobs:',
+                '- bash run_in_background returns a job id.',
+                '- Continue independent work while jobs run; use job_output to read incremental output.',
+                '- Use wait when the current work depends on the job, and job_kill when the work is no longer needed.',
+                '- Background jobs keep stdout and stderr in the job output stream.',
+              ].join('\n')
+            : '',
         }),
       ),
     )
@@ -140,15 +139,15 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     // 后台任务三件套单独一组: 没起过后台任务的会话用不上它们
     group: 'jobs',
     description:
-      '读取后台任务的输出。**增量**的: 每次只返回上次读到之后的新内容。' +
-      '默认不阻塞; wait:true 会等到它结束或超时 (超时返回 [status: running], 任务仍然活着)。' +
-      '每次返回末尾都带 [status: ...]',
+      'Read background job output incrementally. Each call returns content added since the previous read. ' +
+      'By default it does not block; wait:true waits until completion or timeout. Timeout returns [status: running] because the job is still active. ' +
+      'Each result ends with [status: ...].',
     parameters: {
       type: 'object',
       properties: {
-        job_id: { type: 'string', description: '起任务时拿到的 id (如 bash-1)' },
-        wait: { type: 'boolean', description: '阻塞等到它结束 (或 timeout_ms 用完)' },
-        timeout_ms: { type: 'number', description: `wait 的最长毫秒数, 默认 ${waitDefault}, 上限 ${waitCap}` },
+        job_id: { type: 'string', description: 'Job id returned when the job started, such as bash-1.' },
+        wait: { type: 'boolean', description: 'Wait until the job completes or timeout_ms expires.' },
+        timeout_ms: { type: 'number', description: `Maximum wait in milliseconds. Defaults to ${waitDefault}; maximum ${waitCap}.` },
       },
       required: ['job_id'],
     },
@@ -195,7 +194,7 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     name: 'job_list',
     // 后台任务三件套单独一组: 没起过后台任务的会话用不上它们
     group: 'jobs',
-    description: '列出这个会话的后台任务 (跑着的和已结束的), 带 id、种类和状态。',
+    description: 'List background jobs for this session, including id, kind, and status.',
     parameters: { type: 'object', properties: {} },
     handler(_args, _ctx, call): ToolResult {
       const caller = { ...(call?.sessionId ? { sessionId: call.sessionId } : {}) }
@@ -216,13 +215,12 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     // 后台任务三件套单独一组: 没起过后台任务的会话用不上它们
     group: 'jobs',
     description:
-      '请求停掉一个后台任务。立刻返回 —— 任务在真正停下之后才会变成 killed, ' +
-      '期间状态是 stopping。已经结束的任务会告诉你 already-finished。',
+      'Request that a background job stop. Returns immediately; while stopping, the status is stopping. An already-finished job returns already-finished.',
     parameters: {
       type: 'object',
       properties: {
-        job_id: { type: 'string', description: '要停的任务 id' },
-        reason: { type: 'string', description: '为什么不要它了 (会记进任务状态)' },
+        job_id: { type: 'string', description: 'Job id to stop.' },
+        reason: { type: 'string', description: 'Reason the job is no longer needed; stored with the job state.' },
       },
       required: ['job_id'],
     },
@@ -322,7 +320,7 @@ export const invariant = defineInvariant('@meng/plugin-tool-jobs', [
         .filter((b) => b.type === 'text')
         .map((b) => (b as { text: string }).text)
         .join('\n')
-      if (!text.includes(`后台任务 ${id}`)) throw new Error(`投影里没有这条通知: ${text.slice(0, 120)}`)
+      if (!text.includes(`[Background job ${id}`)) throw new Error(`projection is missing the completion notice: ${text.slice(0, 120)}`)
       if (!text.includes('job_output')) throw new Error('通知没告诉模型下一步怎么做')
     },
   },

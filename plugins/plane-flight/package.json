@@ -1,0 +1,81 @@
+{
+  "name": "@meng/plugin-plane-flight",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "一架飞机在会话区上空飞翔：识别输入框状态变化，依次呈现「输入中盘旋 → 准备发射 → 发射弹药飞向用户消息 → 飞到模型输出内容位置」的动画。纯前端 overlay 插件，挂载 shell.overlay。",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "client",
+    "meng.patch.yml",
+    "README.md",
+    "adapter.manifest.yml"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && vite build"
+  },
+  "peerDependencies": {
+    "@meng/core": ">=0.0.0"
+  },
+  "devDependencies": {
+    "@meng/core": "workspace:*",
+    "@meng/modules": "workspace:*",
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "react": "^19.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.0"
+  },
+  "meng": {
+    "plugin": {
+      "apiVersion": 1,
+      "id": "plane-flight",
+      "patch": "./meng.patch.yml"
+    },
+    "client": {
+      "platforms": [
+        "web",
+        "desktop",
+        "mobile"
+      ],
+      "immediately": false,
+      "slots": [
+        "shell.overlay"
+      ]
+    },
+    "adapter": {
+      "kind": "ui",
+      "source": "@meng/plugin-plane-flight"
+    },
+    "activationEvents": [
+      "onToolCall"
+    ],
+    "compatibility": {
+      "host": ">=0.1.0 <1.0.0",
+      "platforms": [
+        "web",
+        "desktop"
+      ]
+    },
+    "permissions": {
+      "network": [],
+      "fs": [
+        "workspace"
+      ],
+      "exec": false
+    }
+  }
+}

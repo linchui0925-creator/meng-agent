@@ -14,10 +14,12 @@
  *   tools/post-execute → 改写结果 (脱敏 / 截断 / 附证据)
  */
 
-import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
+import { defineInvariant, overridesOf, replaceKey, type Ctx, type Disposer } from '@meng/core'
 import { getConfig } from '@meng/config'
 import type { SessionService } from '@meng/session'
 import type { ToolSpec } from '@meng/llm'
+
+export { isReadOnlyBashCommand } from './bash-command.ts'
 
 export const name = 'meng-tools'
 export const inject = ['session', 'llm']
@@ -78,16 +80,74 @@ export type PreDecision =
  *
  * 后两层都是可选的 —— 不给就是没有, 不是"空对象"。
  */
+export type ToolResultStatus = 'ok' | 'missing' | 'partial' | 'denied' | 'failed' | 'needs-user'
+
+export const TOOL_TARGETS = [
+  'workspace', 'file', 'external', 'process', 'plugin', 'memory', 'skill', 'state',
+] as const
+export type ToolTarget = (typeof TOOL_TARGETS)[number]
+
+export const TOOL_ACCESS = ['read', 'write', 'execute', 'network'] as const
+export type ToolAccess = (typeof TOOL_ACCESS)[number]
+
+export const TOOL_EFFECTS = ['none', 'local', 'remote', 'profile'] as const
+export type ToolEffect = (typeof TOOL_EFFECTS)[number]
+
+export const TOOL_RESULT_KINDS = [
+  'answer', 'evidence', 'file', 'build', 'install', 'state', 'process', 'plugin',
+] as const
+export type ToolResultKind = (typeof TOOL_RESULT_KINDS)[number]
+
+/**
+ * 工具自己的能力边界。它不是给模型的行为规则，而是工具接口的一部分：
+ * 路由据此选起始能力面，审批据此判断副作用，界面据此分组，监督器据此理解证据。
+ */
+export interface ToolScope {
+  /** 工具主要操作对象。 */
+  target: ToolTarget
+  /** 可能发生的访问类型。 */
+  access: readonly ToolAccess[]
+  /** 副作用范围。 */
+  effect: ToolEffect
+  /** 结果的主要语义。 */
+  resultKind: ToolResultKind
+  /** 适合使用它的短句。写用途，不写“必须先做什么”。 */
+  useFor: readonly string[]
+  /** 明确不适合的场景，仅作为选择提示。 */
+  notFor?: readonly string[]
+}
+
 export interface ToolResult {
   ok: boolean
   text: string
   error?: string
   /** 被策略/审批/未知工具拦下，不是工具自身执行失败。 */
   blocked?: boolean
+  /**
+   * 机器可读的结果状态。缺省由管线按 blocked/ok 推导，工具无需重复填写。
+   * `missing` / `denied` 等确定结论可让监督器停止无意义重试，而不是猜正文。
+   */
+  status?: ToolResultStatus
+  /** 结果指向的具体对象，例如 URL、文件路径或插件 id。 */
+  target?: string
+  /** 同一对象、同一失败或同一来源的去重键。 */
+  evidenceKey?: string
+  /** 当前对象是否已经得到确定结论。 */
+  terminalForTarget?: boolean
+  /** 建议的下一步，不是强制动作。 */
+  nextOptions?: readonly string[]
   /** 层 2: 结构化真值。比如 bash 的 `{ exitCode, stdout, stderr }` */
   value?: unknown
   /** 层 3: 界面元信息。**不进 wire 的 prompt**, 只进记录库与工具卡 */
   presentation?: Record<string, unknown>
+}
+
+export interface ToolDescriptor {
+  name: string
+  group: string
+  mutates: boolean
+  parallelSafe: boolean
+  scope: ToolScope
 }
 
 export interface ToolDef {
@@ -96,6 +156,15 @@ export interface ToolDef {
   parameters: Record<string, unknown>
   /** mutates 是声明, 不是权限系统: 审批 / 沙箱插件据此决定是否拦 */
   mutates?: boolean
+  /**
+   * 同一批工具调用能否并发执行。
+   *
+   * 只有不依赖同批其他结果、且没有共享副作用的工具才应声明 true。运行时不会
+   * 根据 mutates 推断并发，因为“只读”不等于“可并发等待”或“可重复执行”。
+   */
+  parallelSafe?: boolean
+  /** 工具能力范围。旧插件缺省时由注册表按工具名/分组补齐。 */
+  scope?: ToolScope
   /**
    * 分组。缺省 `core`。
    *
@@ -178,6 +247,12 @@ export interface ToolService {
   registerPolicy(policy: ToolPolicy): Disposer
   /** 统一解析用户开关、任务路线和技能阶段的最终工具面。 */
   resolve(input: { sessionId: string; excludeTools?: readonly string[] }): ToolResolution
+  /** 工具是否声明为只读；未注册时返回 undefined。 */
+  isReadOnly(name: string): boolean | undefined
+  /** 工具是否声明可与其他只读调用并发；未注册时返回 undefined。 */
+  isParallelSafe(name: string): boolean | undefined
+  /** 已注册工具的结构化范围。路由 / 审批 / 界面共用同一份事实。 */
+  describe(): ToolDescriptor[]
   /** 全部已注册的工具。清单 / 调试 / 断言用 —— **不代表会进 prompt** */
   list(): ToolSpec[]
   /** 会进 prompt 的那些（按 `tools.disabled` 过滤） */
@@ -204,6 +279,9 @@ export interface RecordWriter {
     text: string
     value?: unknown
     presentation?: Record<string, unknown>
+    status?: ToolResultStatus
+    evidenceKey?: string
+    terminalForTarget?: boolean
     startedAt: number
     finishedAt: number
   }): string
@@ -232,6 +310,98 @@ const specOf = (d: ToolDef): ToolSpec => ({
   ...(d.group ? { group: d.group } : {}),
 })
 
+const TARGET_SET = new Set<string>(TOOL_TARGETS)
+const ACCESS_SET = new Set<string>(TOOL_ACCESS)
+const EFFECT_SET = new Set<string>(TOOL_EFFECTS)
+const RESULT_KIND_SET = new Set<string>(TOOL_RESULT_KINDS)
+
+/**
+ * 兼容旧插件的范围推导。显式声明总是优先；这里只保证没迁移的工具也不会变成
+ * “没有范围”的黑盒。新增内置工具应尽量显式写 scope。
+ */
+export function inferToolScope(def: Pick<ToolDef, 'name' | 'description' | 'group' | 'mutates'>): ToolScope {
+  const name = def.name
+  const group = def.group ?? 'core'
+  const firstSentence = def.description.split(/[.!?。！？]/)[0]?.trim().slice(0, 180)
+  const useFor = [firstSentence || `${name} capability`]
+
+  if (name === 'read') {
+    return { target: 'file', access: ['read'], effect: 'none', resultKind: 'evidence', useFor: ['Read known text files and return their contents.'] }
+  }
+  if (name === 'write' || name === 'edit') {
+    return { target: 'file', access: ['write'], effect: 'local', resultKind: 'file', useFor: ['Create or change text files in the workspace.'] }
+  }
+  if (name === 'glob' || name === 'grep') {
+    return { target: 'workspace', access: ['read'], effect: 'none', resultKind: 'evidence', useFor: ['Locate files or match text inside a bounded search scope.'] }
+  }
+  if (name === 'bash') {
+    return {
+      target: 'process', access: ['read', 'write', 'execute', 'network'], effect: 'local', resultKind: 'process',
+      useFor: ['Run build, test, package-manager, and other command-line work inside the workspace.'],
+      notFor: ['Use read, grep, glob, write, or edit when one of those direct tools fits.'],
+    }
+  }
+  if (name === 'web_fetch') {
+    return { target: 'external', access: ['read', 'network'], effect: 'remote', resultKind: 'evidence', useFor: ['Read a known URL and preserve its source text.'] }
+  }
+  if (name === 'ask_user_question') {
+    return { target: 'state', access: ['read'], effect: 'none', resultKind: 'answer', useFor: ['Ask for a user-owned decision or missing input.'] }
+  }
+  if (name === 'skill') {
+    return { target: 'skill', access: ['read'], effect: 'none', resultKind: 'evidence', useFor: ['Discover and load project skill instructions.'] }
+  }
+  if (name === 'tool_catalog') {
+    return { target: 'skill', access: ['read'], effect: 'none', resultKind: 'evidence', useFor: ['Discover and load additional capability groups on demand.'] }
+  }
+  if (group === 'memory') {
+    return { target: 'memory', access: ['read'], effect: 'none', resultKind: 'evidence', useFor: ['Retrieve prior conversation evidence when the user explicitly asks for it.'] }
+  }
+  if (group === 'jobs') {
+    return { target: 'process', access: ['read', 'write'], effect: 'local', resultKind: 'process', useFor: ['Inspect or control background jobs.'] }
+  }
+  if (group === 'subagent') {
+    return { target: 'process', access: ['execute'], effect: 'local', resultKind: 'process', useFor: ['Delegate isolated work and inspect child-agent progress.'] }
+  }
+  if (group === 'goal' || group === 'todo' || group === 'plan') {
+    return { target: 'state', access: def.mutates ? ['read', 'write'] : ['read'], effect: def.mutates ? 'local' : 'none', resultKind: 'state', useFor: ['Read or update task runtime state.'] }
+  }
+  if (group.startsWith('plugin')) {
+    return {
+      target: 'plugin', access: ['read', 'write', 'execute'], effect: 'profile', resultKind: 'plugin',
+      useFor: ['Create, inspect, build, install, or operate Dream plugins.'],
+      notFor: ['Do not edit host source when the requested feature can be delivered as a plugin.'],
+    }
+  }
+  return {
+    target: 'workspace',
+    access: def.mutates ? ['read', 'write'] : ['read'],
+    effect: def.mutates ? 'local' : 'none',
+    resultKind: group === 'web' ? 'evidence' : 'evidence',
+    useFor,
+  }
+}
+
+export function normalizeToolScope(def: Pick<ToolDef, 'name' | 'description' | 'group' | 'mutates' | 'scope'>): ToolScope {
+  const scope = def.scope ?? inferToolScope(def)
+  if (!TARGET_SET.has(scope.target)) throw new Error(`工具 ${def.name} 的 scope.target 非法: ${scope.target}`)
+  if (scope.access.length === 0) throw new Error(`工具 ${def.name} 的 scope.access 不能为空`)
+  for (const access of scope.access) {
+    if (!ACCESS_SET.has(access)) throw new Error(`工具 ${def.name} 的 scope.access 含非法值: ${access}`)
+  }
+  if (!EFFECT_SET.has(scope.effect)) throw new Error(`工具 ${def.name} 的 scope.effect 非法: ${scope.effect}`)
+  if (!RESULT_KIND_SET.has(scope.resultKind)) throw new Error(`工具 ${def.name} 的 scope.resultKind 非法: ${scope.resultKind}`)
+  if (scope.useFor.length === 0 || scope.useFor.some((item) => typeof item !== 'string' || !item.trim())) {
+    throw new Error(`工具 ${def.name} 的 scope.useFor 至少需要一个非空用途`)
+  }
+  return scope
+}
+
+function normalizeResult(result: ToolResult): ToolResult {
+  return {
+    ...result,
+    status: result.status ?? (result.blocked ? 'denied' : result.ok ? 'ok' : 'failed'),
+  }
+}
 
 export function apply(ctx: Ctx): Disposer {
   const defs = new Map<string, ToolDef>()
@@ -252,9 +422,27 @@ export function apply(ctx: Ctx): Disposer {
 
   const service: ToolService = {
     registerPolicy(policy) {
-      if (policies.has(policy.id)) throw new Error(`工具策略 ${policy.id} 重复注册`)
+      // 单一所有者资源: 默认后注册者直接失败。只有"声明了 + 用户批准过"的那一行能顶替。
+      const registry = overridesOf(ctx)
+      const by = registry?.current()
+      const key = replaceKey('policy', policy.id)
+      const previous = policies.get(policy.id)
+      const previousOwner = registry?.providerOf(key)
+      if (previous && !registry?.isApprovedFor(key, by)) throw new Error(`工具策略 ${policy.id} 重复注册`)
+      if (previous) registry?.recordShadow({ key, kind: 'policy', target: policy.id, by: by ?? 'unknown' })
       policies.set(policy.id, policy)
-      return () => { policies.delete(policy.id) }
+      registry?.recordProvide(key, by)
+      return () => {
+        if (policies.get(policy.id) !== policy) return
+        if (previous) {
+          // 顶替方卸载 = 把位置还给原主
+          policies.set(policy.id, previous)
+          registry?.restoreProvide(key, previousOwner)
+          return
+        }
+        policies.delete(policy.id)
+        registry?.dropProvide(key)
+      }
     },
 
     resolve(input) {
@@ -289,15 +477,53 @@ export function apply(ctx: Ctx): Disposer {
       }
     },
 
+    isReadOnly(name) {
+      const def = defs.get(name)
+      return def ? def.mutates !== true : undefined
+    },
+
+    isParallelSafe(name) {
+      const def = defs.get(name)
+      return def?.parallelSafe === true ? true : undefined
+    },
+
     register(def) {
-      if (defs.has(def.name)) throw new Error(`工具 ${def.name} 重复注册`)
+      // 单一所有者资源: 默认后注册者直接失败。只有"声明了 + 用户批准过"的那一行能顶替。
+      const registry = overridesOf(ctx)
+      const by = registry?.current()
+      const key = replaceKey('tool', def.name)
+      const previous = defs.get(def.name)
+      const previousOwner = registry?.providerOf(key)
+      if (previous && !registry?.isApprovedFor(key, by)) throw new Error(`工具 ${def.name} 重复注册`)
       if (def.timeoutMs !== undefined) assertTimeout(def.name, def.timeoutMs)
-      defs.set(def.name, def)
+      const normalized: ToolDef = { ...def, scope: normalizeToolScope(def) }
+      if (previous) registry?.recordShadow({ key, kind: 'tool', target: def.name, by: by ?? 'unknown' })
+      defs.set(def.name, normalized)
+      registry?.recordProvide(key, by)
       ctx.emit('tools/registered', def.name)
       return () => {
+        if (defs.get(def.name) !== normalized) return
+        if (previous) {
+          // 顶替方卸载 = 把位置还给原主, 不是把工具删掉
+          defs.set(def.name, previous)
+          registry?.restoreProvide(key, previousOwner)
+          ctx.emit('tools/registered', def.name)
+          return
+        }
         defs.delete(def.name)
+        registry?.dropProvide(key)
         ctx.emit('tools/unregistered', def.name)
       }
+    },
+
+    describe() {
+      return [...defs.values()].map((def) => ({
+        name: def.name,
+        group: def.group ?? 'core',
+        mutates: def.mutates === true,
+        parallelSafe: def.parallelSafe === true,
+        scope: def.scope!,
+      }))
     },
 
     list() {
@@ -345,7 +571,11 @@ export function apply(ctx: Ctx): Disposer {
         // 未知工具也要留事件: 模型调了个不存在的工具, 界面上必须看得见。
         // 否则表现为"模型突然沉默", 而真相只是工具名拼错或插件没装
         session?.append(at, 'tool/blocked', { ...meta, reason: `未知工具 ${call.name}` })
-        return { ok: false, text: '', error: `未知工具 ${call.name}`, blocked: true }
+        return {
+          ok: false, text: '', error: `未知工具 ${call.name}`, blocked: true,
+          status: 'failed', terminalForTarget: true,
+          nextOptions: ['Use a tool present in the current tool list, or load the relevant capability group.'],
+        }
       }
 
       const decision = await ctx.waterfall<PreDecision>('tools/pre-execute', [call, def], () => ({
@@ -394,14 +624,22 @@ export function apply(ctx: Ctx): Disposer {
             ...meta,
             reason: `需要审批但无审批通道, 已拒绝: ${decision.reason}`,
           })
-          return { ok: false, text: '', error: `需要审批 (无通道, 已拒绝): ${decision.reason}`, blocked: true }
+          return {
+            ok: false, text: '', error: `需要审批 (无通道, 已拒绝): ${decision.reason}`, blocked: true,
+            status: 'denied', terminalForTarget: true,
+            nextOptions: ['Ask the user for permission, change the target, or use an allowed read-only path.'],
+          }
         }
       }
 
       if (!allowed) {
         const reason = denyReason || `工具 ${call.name} 被拦截`
-        session?.append(at, 'tool/blocked', { ...meta, reason })
-        return { ok: false, text: '', error: reason, blocked: true }
+        session?.append(at, 'tool/blocked', { ...meta, reason, status: 'denied' })
+        return {
+          ok: false, text: '', error: reason, blocked: true,
+          status: 'denied', terminalForTarget: true,
+          nextOptions: ['Use the reason to change tool, permission, or arguments before trying again.'],
+        }
       }
 
       session?.append(at, 'tool/called', { ...meta, args: call.args })
@@ -416,7 +654,7 @@ export function apply(ctx: Ctx): Disposer {
         const raw = await ctx.waterfall<ToolResult>('tools/execute', [call, def], () =>
           def.handler(call.args, ctx, call),
         )
-        result = await ctx.waterfall<ToolResult>('tools/post-execute', [call, raw], () => raw)
+        result = normalizeResult(await ctx.waterfall<ToolResult>('tools/post-execute', [call, raw], () => raw))
       } catch (err) {
         // tool/called 已经写出去了；异常也不能留下没有配对的 tool-call。
         // 照旧把异常向上抛，让本轮按原逻辑失败，同时补一个可投影的失败结果。
@@ -435,9 +673,12 @@ export function apply(ctx: Ctx): Disposer {
 
       // 事件里那份是**回显**, 不是数据。全文落记录库, 事件只带一个 id。
       // 这不是优化, 是分工: 事件流要能被完整回放, 而回放不该读几 MB 的 stdout
-      const text = result.ok
+      const baseText = result.ok
         ? result.text
         : (result.error?.trim() || result.text.trim() || '工具执行失败（未返回原因）')
+      const text = result.status && result.status !== 'ok'
+        ? `[status: ${result.status}]\n${baseText}`
+        : baseText
       /**
        * **没有 sessionId 的调用不落记录。**
        *
@@ -459,6 +700,9 @@ export function apply(ctx: Ctx): Disposer {
         ...(result.error ? { error: result.error } : {}),
         text,
         ...(result.value === undefined ? {} : { value: result.value }),
+        ...(result.status ? { status: result.status } : {}),
+        ...(result.evidenceKey ? { evidenceKey: result.evidenceKey } : {}),
+        ...(result.terminalForTarget === undefined ? {} : { terminalForTarget: result.terminalForTarget }),
         // 界面元信息: 工具自己给的 + 管线补的耗时。组名让界面能按组归类
         presentation: {
           group: def.group ?? 'core',
@@ -475,6 +719,11 @@ export function apply(ctx: Ctx): Disposer {
         // 否则一个失败的 bash 能把 200KB stderr 灌进事件流, 每条 WS 帧都背着它
         result: text.slice(0, 2000),
         ok: result.ok,
+        ...(result.status ? { status: result.status } : {}),
+        ...(result.target ? { target: result.target } : {}),
+        ...(result.evidenceKey ? { evidenceKey: result.evidenceKey } : {}),
+        ...(result.terminalForTarget === undefined ? {} : { terminalForTarget: result.terminalForTarget }),
+        ...(result.nextOptions?.length ? { nextOptions: [...result.nextOptions] } : {}),
         // 全文的真实大小 + 取全文的钥匙。`truncated` 让界面不必自己数长度
         bytes: Buffer.byteLength(text),
         truncated: text.length > 2000,

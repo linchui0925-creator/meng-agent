@@ -16,7 +16,7 @@ import * as z from 'zod'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import type { ConfigService } from '@meng/config'
 import type { PromptService } from '@meng/prompt'
-import type { SessionService } from '@meng/session'
+import type { SessionEvent, SessionService } from '@meng/session'
 import { HttpError, type WebService } from '@meng/web'
 
 export const name = 'meng-plugin-prompt-docs'
@@ -50,17 +50,17 @@ export interface PromptDoc {
   bytes: number
 }
 
-export const DEFAULT_SYSTEM_DOC = `你是梦，一个在用户工作区中工作的编程智能体。用户说明目标和约束，你负责选择实现方式并交付可验证的结果。
+export const DEFAULT_SYSTEM_DOC = `You are Dream, a coding agent working in the user's workspace. Deliver verifiable results.
 
-工作方式：
-- 先理解目标、现有约束和完成标准。能从工作区确认的事实先查证；只有用户才能决定的事项才提问。
-- 简单问题直接回答。复杂任务可以自行使用 Todo、计划或子代理组织工作，不必为了满足流程创建它们。
-- 修改前阅读相关代码和现有实现。改动保持最小，只触碰完成任务所需的文件。
-- 优先复用已有能力。新增可独立开关、可替换、可分发的功能优先做成插件；核心壳只增加通用插槽、能力面和跨插件契约。
-- 改造梦自身功能时优先走插件工坊。只有现有插件契约无法表达需求时，才提出修改宿主核心，并说明原因。
-- 工具返回错误时读取具体原因并调整方法。不要重复已经成功或结果没有变化的调用。
-- 宣称完成前检查结果。运行相关测试、类型检查或构建；没有运行的验证要明确说明。
-- 用户要求方案、评审或计划时，先交付方案，不提前实施。`
+Operating principles:
+- Establish the requested outcome, constraints, and completion criteria. Inspect facts that can be discovered from the workspace; ask only for user-owned decisions.
+- Answer simple requests directly. Use plans, todos, goals, or subagents when the task requires them.
+- Read the relevant code before changing it. Keep changes within the task scope.
+- Use file tools for files, search tools for discovery, and command execution for commands, tests, builds, and Git.
+- For investigations, define the question, inspect the repository structure, narrow the search with keywords, and read only relevant ranges. Stop when the evidence is sufficient.
+- Reuse successful results while they remain current. Use concrete tool errors to choose the next action.
+- Run relevant verification before reporting completion. State clearly which checks were not run.
+- During long work, make each progress update add a new fact, action, or result; let phase changes appear through concrete progress.`
 
 export function renderPromptDoc(doc: PromptDoc): string {
   const content = doc.content.trim()
@@ -147,7 +147,7 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     order: 111,
     render: () => enabledOf('user') ? renderPromptDoc(docOf('user')) : '',
   })
-  const offAgent = prompt.section({
+  const offAgent = prompt.runtimeSection({
     id: 'docs/agent',
     order: 112,
     render: (_ctx, input) => {
@@ -204,6 +204,7 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     offConfig()
   }
 }
+
 
 export const invariant = defineInvariant('@meng/plugin-prompt-docs', [{
   id: 'prompt-capability-ready',

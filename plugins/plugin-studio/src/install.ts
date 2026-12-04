@@ -5,16 +5,23 @@ import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { extract as extractTar, list as listTar } from 'tar'
+import { parse as parseYaml } from 'yaml'
 import { ProfileStore, type ProfilePackage } from '@meng/plugin-manifest'
 import { readSignature, readTrustStore, verifyArchiveSignature } from './signing.ts'
 import { validatePlugin } from './validate.ts'
 import { isUnsafeArchivePath, verifyPluginPackage } from './package.ts'
+import { assertReplacesApproved } from './replaces.ts'
 
 export interface ClientInstallInfo {
   dir: string
   platforms?: string[]
   immediately?: boolean
   slots?: string[]
+}
+
+export interface BackendInstallInfo {
+  entry: string
+  runtime: 'restart-required'
 }
 
 export interface InstallResult {
@@ -28,6 +35,8 @@ export interface InstallResult {
   sha256: string
   /** 前端面存在时返回运行中热注入所需信息。 */
   client?: ClientInstallInfo
+  /** 后端入口存在时，必须重启后才会加载。 */
+  backend?: BackendInstallInfo
 }
 
 export interface UninstallResult {
@@ -37,6 +46,7 @@ export interface UninstallResult {
   version: string
   transactionId: string
   dataPreserved: true
+  backend?: BackendInstallInfo
 }
 
 export interface RollbackResult {
@@ -71,6 +81,18 @@ export interface InstallOptions {
   signature?: string
   trustStore?: string
   requireSignature?: boolean
+  /**
+   * 用户这一次明确确认要放行的替换键 (`kind:target`)。
+   * 插件声明了 meng.replaces 而这里没有对应 key 时, 安装**不发生**并抛
+   * ReplacesApprovalRequiredError —— 取消就是不装, 不会留下半个包。
+   */
+  approveReplaces?: string[]
+  /** 冲突检测用: 运行中的状态图。缺省也能装, 只是弹窗里看不到"当前由谁提供"。 */
+  graph?: ReplaceGraph
+}
+
+export interface ReplaceGraph {
+  snapshot(): Array<{ id: string; name: string; provides?: string[]; status?: string }>
 }
 
 export async function installArchive(profileDir: string, archive: string, options: InstallOptions = {}): Promise<InstallResult> {
@@ -104,8 +126,21 @@ async function installArchiveUnlocked(profileDir: string, archive: string, optio
       throw new Error(`插件包含运行依赖 [${dependencies.join(', ')}]；请使用 package-manager installer，不能按自包含包安装`)
     }
 
+    // 审批闸门必须在**任何写入之前**: store.init() 会建 profile, 事务会备份文件。
+    // 用户取消 = 这里抛错 = 一个字节都没动过。
+    const conflicts = assertReplacesApproved({
+      profileDir: profile,
+      packageDir,
+      packageName: name,
+      pluginId,
+      ...(options.approveReplaces ? { approveReplaces: options.approveReplaces } : {}),
+      ...(options.graph ? { graph: options.graph } : {}),
+    })
+    const approvedKeys = conflicts.map((item) => item.key)
+
     const store = new ProfileStore(profile)
     store.init()
+    assertToolNamesAvailable(profile, packageDir, name, approvedKeys)
     const before = store.list().find((item) => item.name === name)
     transaction = createTransaction(profile, {
       id: `${Date.now()}-${pluginId}`,
@@ -124,8 +159,12 @@ async function installArchiveUnlocked(profileDir: string, archive: string, optio
     mkdirSync(dirname(staging), { recursive: true })
     cpSync(packageDir, staging, { recursive: true })
     renameSync(staging, target)
-    store.add(name, version, { enabled: true })
+    store.add(name, version, {
+      enabled: true,
+      ...(approvedKeys.length ? { replacesApproved: approvedKeys } : {}),
+    })
     const client = clientInfoOf(target, pkg)
+    const backend = backendInfoOf(target, pkg)
     return {
       profile,
       name,
@@ -136,6 +175,7 @@ async function installArchiveUnlocked(profileDir: string, archive: string, optio
       enabled: true,
       sha256,
       ...(client ? { client } : {}),
+      ...(backend ? { backend } : {}),
     }
   } catch (error) {
     if (transaction) restoreTransaction(profile, transaction)
@@ -154,6 +194,9 @@ export interface PackageInstallOptions {
   signature?: string
   trustStore?: string
   requireSignature?: boolean
+  /** 同 InstallOptions.approveReplaces: 没批准就抛错, 什么都不装。 */
+  approveReplaces?: string[]
+  graph?: ReplaceGraph
 }
 
 /**
@@ -199,8 +242,19 @@ async function installPackageUnlocked(
       throw new Error('插件依赖需要联网安装；请显式设置 allowNetwork=true')
     }
 
+    const conflicts = assertReplacesApproved({
+      profileDir: profile,
+      packageDir,
+      packageName: name,
+      pluginId,
+      ...(options.approveReplaces ? { approveReplaces: options.approveReplaces } : {}),
+      ...(options.graph ? { graph: options.graph } : {}),
+    })
+    const approvedKeys = conflicts.map((item) => item.key)
+
     const store = new ProfileStore(profile)
     store.init()
+    assertToolNamesAvailable(profile, packageDir, name, approvedKeys)
     const before = store.list().find((item) => item.name === name)
     transaction = createTransaction(profile, {
       id: `${Date.now()}-pm-${pluginId}`,
@@ -216,7 +270,7 @@ async function installPackageUnlocked(
     if (existsSync(target)) renameSync(target, join(transaction, 'previous-package'))
 
     const spec = `file:${file}`
-    store.add(name, spec, { enabled: true, version })
+    store.add(name, spec, { enabled: true, version, ...(approvedKeys.length ? { replacesApproved: approvedKeys } : {}) })
     const env = { ...process.env, ...(options.npmCache ? { npm_config_cache: options.npmCache } : {}) }
     const manager = options.packageManager ?? 'npm'
     const args = manager === 'pnpm'
@@ -235,8 +289,9 @@ async function installPackageUnlocked(
     if (installedPkg.name !== name || installedPkg.version !== version) {
       throw new Error(`安装结果不匹配: 期望 ${name}@${version}，实际 ${String(installedPkg.name)}@${String(installedPkg.version)}`)
     }
-    store.add(name, spec, { enabled: true, version })
+    store.add(name, spec, { enabled: true, version, ...(approvedKeys.length ? { replacesApproved: approvedKeys } : {}) })
     const client = clientInfoOf(target, installedPkg)
+    const backend = backendInfoOf(target, installedPkg)
     return {
       profile,
       name,
@@ -247,6 +302,7 @@ async function installPackageUnlocked(
       enabled: true,
       sha256,
       ...(client ? { client } : {}),
+      ...(backend ? { backend } : {}),
     }
   } catch (error) {
     if (transaction) restoreTransaction(profile, transaction)
@@ -269,6 +325,7 @@ function uninstallPluginUnlocked(profileDir: string, name: string): UninstallRes
   const target = targetOf(profile, name)
   const pkg = existsSync(join(target, 'package.json')) ? readPackage(target) : undefined
   const pluginId = pkg ? pluginIdOf(pkg) : name
+  const backend = pkg ? backendInfoOf(target, pkg) : undefined
   const transaction = createTransaction(profile, {
     id: `${Date.now()}-uninstall-${pluginId}`,
     name,
@@ -380,6 +437,45 @@ function targetOf(profile: string, name: string): string {
   return join(profile, 'node_modules', ...parts)
 }
 
+function declaredTools(directory: string): string[] {
+  const file = join(directory, 'adapter.manifest.yml')
+  if (!existsSync(file)) return []
+  const manifest = parseYaml(readFileSync(file, 'utf8')) as {
+    capabilities?: { tools?: unknown }
+  }
+  return Array.isArray(manifest.capabilities?.tools)
+    ? manifest.capabilities.tools.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    : []
+}
+
+function assertToolNamesAvailable(
+  profile: string,
+  packageDir: string,
+  packageName: string,
+  approvedKeys: readonly string[] = [],
+): void {
+  const requested = declaredTools(packageDir)
+  if (requested.length === 0) return
+  const duplicate = requested.find((name, index) => requested.indexOf(name) !== index)
+  if (duplicate) throw new Error(`插件声明了重复工具名: ${duplicate}`)
+  // 用户已经确认"这个工具名让给它" = 不再当冲突拦。装载期还有第二道闸。
+  const approved = new Set(approvedKeys)
+
+  for (const installed of new ProfileStore(profile).list()) {
+    if (!installed.enabled || installed.name === packageName) continue
+    const installedDir = targetOf(profile, installed.name)
+    if (!existsSync(installedDir)) continue
+    const occupied = new Set(declaredTools(installedDir))
+    const conflict = requested.find((name) => occupied.has(name) && !approved.has(`tool:${name}`))
+    if (conflict) {
+      throw new Error(
+        `插件工具名冲突: ${conflict} 已被 ${installed.name} 使用。` +
+        '工具名在整个 Dream 中唯一；请给新工具加插件前缀，例如 <plugin-id>_<action>。',
+      )
+    }
+  }
+}
+
 function transactionsOf(profile: string): string {
   return join(profile, '.meng', 'plugin-transactions')
 }
@@ -447,6 +543,18 @@ function readPackage(dir: string): PackageShape {
   const file = join(dir, 'package.json')
   if (!existsSync(file)) throw new Error(`插件包缺少 package.json: ${dir}`)
   return JSON.parse(readFileSync(file, 'utf8')) as PackageShape
+}
+
+function backendInfoOf(root: string, pkg: PackageShape): BackendInstallInfo | undefined {
+  const entryRaw = typeof pkg.main === 'string'
+    ? pkg.main
+    : exportEntry(pkg.exports, '.')
+  if (!entryRaw) return undefined
+  const entry = resolve(root, entryRaw)
+  const rel = relative(root, entry)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined
+  if (!existsSync(entry) || !statSync(entry).isFile()) return undefined
+  return { entry: rel.split(sep).join('/'), runtime: 'restart-required' }
 }
 
 function clientInfoOf(root: string, pkg: PackageShape): ClientInstallInfo | undefined {

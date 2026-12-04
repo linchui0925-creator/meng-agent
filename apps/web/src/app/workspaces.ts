@@ -113,7 +113,7 @@ export function splitByWorkspace(
  *
  * 三种情况:
  *   · 选中了某个工作区 → 它的名字
- *   · 没选 → 「不指定目录」——**不要**显示成"默认"，那会让人以为有个隐藏的默认值
+ *   · 没选 → 「本机电脑」——这是真实默认工作区，不是隐藏值
  *   · 选中的工作区已经不在列表里（被删了）→ 仍然显示它的 id，让人看得出这条会话
  *     指向一个不存在的地方，而不是悄悄变回"不指定"
  */
@@ -121,7 +121,7 @@ export function workspaceLabelOf(
   id: string | undefined,
   workspaces: readonly Workspace[],
 ): string {
-  if (id === undefined) return '不指定目录'
+  if (id === undefined) return '本机电脑'
   const found = workspaces.find((w) => w.id === id)
   return found === undefined ? id : found.name
 }

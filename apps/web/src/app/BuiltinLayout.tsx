@@ -9,11 +9,11 @@
  * 就等于把别人的插件全埋了, 所以渲染子 slot 是布局契约的一部分。
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from 'react'
 
-import { Badge, Button, IconButton, ScrollArea, Separator, Spinner, Tooltip } from '@meng/ui'
+import { Badge, Button, IconButton, ScrollArea, Spinner, Tooltip, useReducedMotion } from '@meng/ui'
 
-import { PlusIcon, LayersIcon, GearIcon } from './icons.tsx'
+import { PlusIcon, LayersIcon, GearIcon, EditIcon, RefreshIcon } from './icons.tsx'
 import type { LayoutApi, MessageRowApi, ToolCardApi } from './layout.ts'
 import { waitingState, windowMessages, type Message, type ModifiedFile, type WaitState } from './conversation.ts'
 import { WHISPER_DELAY_BY_PREF, WHISPER_HOLD_MS } from './whisper.ts'
@@ -23,12 +23,16 @@ import { BuiltinComposer } from './BuiltinComposer.tsx'
 import { CopyButton } from './CopyButton.tsx'
 import { AutolinkText, Markdown } from './Markdown.tsx'
 import { JobTray } from './JobTray.tsx'
+import { CommandPalette, type PaletteCommand } from './CommandPalette.tsx'
 import { QuestionCard } from './QuestionCard.tsx'
 import { PluginPanel } from './PluginPanel.tsx'
 import { RunTimeline } from './RunTimeline.tsx'
+import { nextFollowScrollTop } from './run-presentation.ts'
 import { FileInspector } from './FileInspector.tsx'
 import { SidebarNav } from './SidebarNav.tsx'
 import { SidebarSessions } from './SidebarSessions.tsx'
+import { StatusIsland } from './StatusIsland.tsx'
+import { FlightChip, type FlightChipPlan, type FlightVariant } from './FlightChip.tsx'
 import styles from './App.module.css'
 
 const SUGGESTIONS = ['给我讲讲这个平台', '帮我看看当前的工具列表', '设计一个插件加载流程']
@@ -73,6 +77,7 @@ export function BuiltinLayout(api: LayoutApi) {
     composer,
     question,
     pluginNavCount,
+    attention,
     questionNotice,
     dismissQuestionNotice,
     Slot,
@@ -86,6 +91,109 @@ export function BuiltinLayout(api: LayoutApi) {
   // 窗口大小归会话所有: 换会话时翻过的页数没有意义, 回到 60
   const [windowSize, setWindowSize] = useState(MESSAGE_WINDOW)
   const [selectedFile, setSelectedFile] = useState<ModifiedFile>()
+  /* 距离底部超过一屏提示的高度就浮出「回到最新」; 贴底时自动收起。 */
+  const [awayFromBottom, setAwayFromBottom] = useState(false)
+  /* 离开底部期间新增的消息数；同一轮流式更新算一条，不把每个 chunk 都计数。 */
+  const [unseenMessages, setUnseenMessages] = useState(0)
+  const seenMessageIds = useRef<Set<string>>(new Set())
+  /* 整窗拖放: 用户把图片丢在聊天区也能收下, 不必精确落在输入框那条窄栏里。 */
+  const [fileDrag, setFileDrag] = useState(false)
+  const [fileDragCount, setFileDragCount] = useState(0)
+  const fileDragDepth = useRef(0)
+
+  const dropHasFiles = (event: DragEvent<HTMLDivElement>): boolean =>
+    Array.from(event.dataTransfer.types).includes('Files')
+
+  const droppedFileCount = (event: DragEvent<HTMLDivElement>): number => {
+    const items = event.dataTransfer.items?.length ?? 0
+    return items > 0 ? items : event.dataTransfer.files.length
+  }
+
+  const scrollContentRef = useRef<HTMLDivElement>(null)
+  const scrollFrame = useRef<number | undefined>(undefined)
+  const lastScrollHeight = useRef(0)
+
+  /**
+   * 流式跟随器：一帧最多写一次 scrollTop，而且只补内容长高的差值。
+   * 直接在每个 chunk 里写 scrollHeight 会和浏览器锚定互相补偿，表现就是窗口上下抖。
+   */
+  const scheduleScrollFollow = useCallback(() => {
+    if (scrollFrame.current !== undefined) return
+    scrollFrame.current = requestAnimationFrame(() => {
+      scrollFrame.current = undefined
+      const element = scrollRef.current
+      if (element === null || element.clientHeight <= 0) return
+      const nextTop = nextFollowScrollTop({
+        currentTop: element.scrollTop,
+        scrollHeight: element.scrollHeight,
+        clientHeight: element.clientHeight,
+        previousHeight: lastScrollHeight.current,
+        following: stickToBottom.current,
+      })
+      if (Math.abs(nextTop - element.scrollTop) >= 0.5) element.scrollTop = nextTop
+      lastScrollHeight.current = element.scrollHeight
+    })
+  }, [scrollRef, stickToBottom])
+
+  useEffect(() => {
+    const content = scrollContentRef.current
+    const element = scrollRef.current
+    if (content === null || element === null) return
+    lastScrollHeight.current = element.scrollHeight
+    const observer = new ResizeObserver(scheduleScrollFollow)
+    observer.observe(content)
+    scheduleScrollFollow()
+    return () => {
+      observer.disconnect()
+      if (scrollFrame.current !== undefined) {
+        cancelAnimationFrame(scrollFrame.current)
+        scrollFrame.current = undefined
+      }
+    }
+  }, [scheduleScrollFollow, scrollRef])
+
+  useEffect(() => { scheduleScrollFollow() }, [messages, scheduleScrollFollow])
+
+  const jumpToLatest = (): void => {
+    const element = scrollRef.current
+    if (element === null) return
+    stickToBottom.current = true
+    setAwayFromBottom(false)
+    setUnseenMessages(0)
+    seenMessageIds.current = new Set(messages.map((message) => message.id))
+    element.scrollTop = element.scrollHeight
+    lastScrollHeight.current = element.scrollHeight
+  }
+
+  /** “编辑 / 继续 / 重试”把内容放回输入框后，焦点也跟过去。 */
+  const fillComposer = (text: string): void => {
+    composer.setValue(text)
+    jumpToLatest()
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入消息"]')?.focus()
+    })
+  }
+
+  useEffect(() => {
+    if (stickToBottom.current) {
+      seenMessageIds.current = new Set(messages.map((message) => message.id))
+      setUnseenMessages(0)
+      return
+    }
+    setUnseenMessages(messages.filter((message) => !seenMessageIds.current.has(message.id)).length)
+  }, [messages])
+
+  /* ⌘, 打开设置 —— 命令面板里一直写着这个提示, 之前它只是个装饰。 */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if ((event.metaKey || event.ctrlKey) && event.key === ',') {
+        event.preventDefault()
+        onOpenSettings()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onOpenSettings])
   useEffect(() => setWindowSize(MESSAGE_WINDOW), [sessionId])
   useEffect(() => { if (!plugins.open) setSelectedFile(undefined) }, [plugins.open])
   function openFile(file: ModifiedFile): void {
@@ -93,6 +201,109 @@ export function BuiltinLayout(api: LayoutApi) {
     if (!plugins.open) plugins.toggle()
   }
   const { visible, hidden } = windowMessages(messages, windowSize)
+
+  /* ── 飞行片 ───────────────────────────────────────────────────────
+     两处「有东西从 A 到了 B」值得飞一下:
+       1. 用户按发送 → 消息出现在列表里 (它是从发送键来的);
+       2. 后台任务落定 → 计数进状态岛的 dock (它是从会话顶部那条任务条来的)。
+     飞行本身只是**提示方向**, 数据已经在位; 所以减动效时整段跳过, 不做「慢慢淡出」。
+  */
+  const reduced = useReducedMotion()
+  const [chip, setChip] = useState<FlightChipPlan | null>(null)
+
+  const fire = useCallback(
+    (
+      fromSelector: string,
+      toSelector: string,
+      at: (rect: DOMRect) => { x: number; y: number },
+      variant: FlightVariant,
+      bow: { x: number; y: number },
+      durationMs: number,
+    ): boolean => {
+      if (reduced || typeof document === 'undefined') return false
+      const fromEl = document.querySelector(fromSelector)
+      const toEl = document.querySelector(toSelector)
+      if (fromEl === null || toEl === null) return false
+      const from = fromEl.getBoundingClientRect()
+      const to = toEl.getBoundingClientRect()
+      setChip({
+        from: { x: from.left + from.width / 2, y: from.top + from.height / 2 },
+        to: at(to),
+        bow,
+        durationMs,
+        variant,
+        onLand: () => {
+          setChip(null)
+          // 落点给一个 220ms 的「到了」—— 没有这一步, 飞行片消失的那一刻用户会以为它丢了。
+          if (toEl.isConnected) {
+            toEl.setAttribute('data-flight-land', '')
+            window.setTimeout(() => toEl.removeAttribute('data-flight-land'), 220)
+          }
+        },
+      })
+      return true
+    },
+    [reduced],
+  )
+
+  /** 最新一条用户消息 —— 发送后飞行片的落点。 */
+  const lastUserId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index]
+      if (message?.role === 'user') return message.id
+    }
+    return undefined
+  }, [messages])
+
+  /*
+    触发条件是「多了一条用户消息」, 不是「busy 上升沿」。
+    原来挂在 busy 上, 结果 fixture 内核秒回 (busy 一帧都没真过) 就完全不飞;
+    而真实内核里 busy 与消息出现也可能错开一帧, 同样会漏。
+    语义上本来就是「用户按了发送 → 消息出现在列表里」, 直接盯这个变化更准。
+    换会话 / 首次挂载不飞: 那不是「刚刚发出」, 只是把已有内容画出来。
+  */
+  const seenUserId = useRef<string | undefined>(lastUserId)
+  const seenSession = useRef(sessionId)
+  useEffect(() => {
+    if (seenSession.current !== sessionId) {
+      seenSession.current = sessionId
+      seenUserId.current = lastUserId
+      return
+    }
+    if (lastUserId === undefined || lastUserId === seenUserId.current) return
+    // 落点取气泡那一侧 (用户消息靠右), 而不是整行的中心 —— 整行很宽, 飞向中心看着像飞错地方。
+    const launched = fire(
+      '[data-composer-send]',
+      `[data-message-id="${CSS.escape(lastUserId)}"]`,
+      (rect) => ({ x: rect.right - 48, y: rect.top + 26 }),
+      'message',
+      { x: 0, y: -18 },
+      520,
+    )
+    // 只有真飞出去才记账; 元素还没挂上就留到下一次渲染再试。
+    if (launched) seenUserId.current = lastUserId
+  }, [lastUserId, sessionId, fire])
+
+  const settledSeen = useRef<number | null>(null)
+  const settled = jobs.filter((job) => job.status !== 'running').length
+  useEffect(() => {
+    // 首次挂载不飞: 那不是「刚刚落定」, 只是把已有状态画出来。
+    if (settledSeen.current === null) {
+      settledSeen.current = settled
+      return
+    }
+    const grew = settled > settledSeen.current
+    settledSeen.current = settled
+    if (!grew) return
+    fire(
+      '[data-session-activity]',
+      '[data-status-dock]',
+      (rect) => ({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }),
+      'job',
+      { x: 0, y: 14 },
+      640,
+    )
+  }, [settled, fire])
 
   /**
    * 现在在等什么 —— 从消息投影里读, 不另存一份状态。
@@ -142,8 +353,69 @@ export function BuiltinLayout(api: LayoutApi) {
     }
   }, [prefs.whisperWhen])
 
+  /* 顶栏标题取**会话名**而不是后端 id: 一串 8 位十六进制对人没有任何信息量。 */
+  const sessionTitle = view === 'tasks'
+    ? '定时任务'
+    : sessions.find((item) => item.sessionId === sessionId)?.title ?? '新会话'
+  const modelLabel = view === 'chat' ? composer.controls?.model : undefined
+  const permissionLabel = view === 'chat'
+    ? composer.controls?.permissionOptions
+      .find((option) => option.value === composer.controls?.permission)?.label
+    : undefined
+
+  /* ⌘K 里的动作。全部是宿主已有的入口, 面板只负责把它们排成一份可搜索的清单 ——
+     命令面板最容易腐烂的地方就是自己另起一套动作, 然后和按钮行为对不上。 */
+  const paletteCommands = useMemo<PaletteCommand[]>(() => [
+    { id: 'new', label: '新建会话', run: onNewSession },
+    { id: 'settings', label: '打开设置', hint: '⌘,', run: onOpenSettings },
+    { id: 'plugins', label: '插件状态面板', run: plugins.toggle },
+    {
+      id: 'theme',
+      label: theme === 'dark' ? '切换到浅色主题' : '切换到深色主题',
+      run: () => onThemeChange(theme === 'dark' ? 'light' : 'dark'),
+    },
+    { id: 'tasks', label: '打开定时任务', run: () => onViewChange('tasks') },
+    { id: 'chat', label: '回到对话', run: () => onViewChange('chat') },
+    { id: 'workspace', label: '新建工作区', hint: '选择本机目录', run: onNewWorkspace },
+    { id: 'latest', label: '回到最新消息', hint: '滚动到底部', run: jumpToLatest },
+    ...(composer.busy ? [{ id: 'stop', label: '停止当前轮', hint: 'Esc', run: composer.stop }] : []),
+    ...(composer.controls?.compactContext === undefined
+      ? []
+      : [{ id: 'compact', label: '立即整理上下文', run: () => void composer.controls?.compactContext?.() }]),
+  ], [onNewSession, onOpenSettings, plugins, theme, onThemeChange, onViewChange, onNewWorkspace, composer.busy, composer.stop, composer.controls, jumpToLatest])
+
   return (
-    <div className={styles.shell}>
+    <div
+      className={styles.shell}
+      onDragEnter={(event) => {
+        if (event.defaultPrevented || !dropHasFiles(event)) return
+        event.preventDefault()
+        fileDragDepth.current += 1
+        setFileDrag(true)
+        setFileDragCount(droppedFileCount(event))
+      }}
+      onDragOver={(event) => {
+        if (event.defaultPrevented || !dropHasFiles(event)) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+      }}
+      onDragLeave={(event) => {
+        if (!fileDrag) return
+        fileDragDepth.current = Math.max(0, fileDragDepth.current - 1)
+        if (fileDragDepth.current === 0) {
+          setFileDrag(false)
+          setFileDragCount(0)
+        }
+      }}
+      onDrop={(event) => {
+        if (event.defaultPrevented || !dropHasFiles(event)) return
+        event.preventDefault()
+        fileDragDepth.current = 0
+        setFileDrag(false)
+        setFileDragCount(0)
+        composer.addFiles(Array.from(event.dataTransfer.files))
+      }}
+    >
       {/* data-density=compact 只作用于这一列: 会话列表天生该紧, 而右边正文要呼吸感。
           密度是继承的 CSS 变量, 写在这里就等于「只让侧栏紧凑」, 不需要全局开关。 */}
       <aside className={styles.sidebar} data-density="compact">
@@ -151,8 +423,8 @@ export function BuiltinLayout(api: LayoutApi) {
           <div className={styles.brandRow}>
             <div className={styles.brandMark} aria-hidden="true">梦</div>
             <div className={styles.brandCopy}>
-              <div className={styles.brand}>MENG</div>
-              <div className={styles.brandSub}>PERSONAL AGENT</div>
+              <div className={styles.brand}>梦</div>
+              <div className={styles.brandSub}>0.3</div>
             </div>
           </div>
           {fixture && (
@@ -179,8 +451,6 @@ export function BuiltinLayout(api: LayoutApi) {
           </Button>
         </div>
 
-        <Separator />
-
         <SidebarNav
           pluginCount={pluginNavCount}
           plugins={plugins}
@@ -201,6 +471,8 @@ export function BuiltinLayout(api: LayoutApi) {
             now={Date.now()}
             onSelect={onSelectSession}
             archivedIds={archivedSessionIds}
+            runningId={composer.busy ? sessionId : undefined}
+            attentionIds={attention.sessionIds}
             onArchive={onArchiveSession}
             onDelete={onDeleteSession}
             onRename={onRenameSession}
@@ -222,42 +494,59 @@ export function BuiltinLayout(api: LayoutApi) {
           <button
             type="button"
             className={styles.footSettings}
+            onClick={plugins.toggle}
+            title="插件库 / 插件状态"
+          >
+            插件
+          </button>
+          <button
+            type="button"
+            className={styles.footSettings}
             onClick={onOpenSettings}
             data-sidebar-settings=""
             title="模型 / 工作区 / 接口密钥 / 外观"
           >
-            <span className={styles.footIcon} aria-hidden="true">
-              <GearIcon />
-            </span>
             设置
           </button>
         </div>
       </aside>
 
       <main className={styles.main}>
-        {pluginView.route ? (
-          <Slot.Chain
-            name="plugin.view"
-            owner={pluginView}
-            fallback={(
-              <div className={styles.pluginRouteFallback}>
-                <p>这个插件页面当前不可用。</p>
-                <Button variant="secondary" size="sm" onClick={pluginView.close}>返回对话</Button>
-              </div>
-            )}
-          />
-        ) : null}
-        <div
-          className={styles.mainBase}
-          data-plugin-route={pluginView.route ? '' : undefined}
-          aria-hidden={pluginView.route ? true : undefined}
-        >
+        {view === 'chat' && (
+          <div className={styles.conversationDecorations}>
+            <Slot name="conversation.decorations" props={{ sessionId }} />
+          </div>
+        )}
+        <Slot.Chain
+          name="main"
+          owner={{ ...pluginView, view, sessionId }}
+          overlay
+          fallback={(
+            <>
+              {pluginView.route ? (
+                <Slot.Chain
+                  name="plugin.view"
+                  owner={pluginView}
+                  fallback={(
+                    <div className={styles.pluginRouteFallback}>
+                      <p>这个插件页面当前不可用。</p>
+                      <Button variant="secondary" size="sm" onClick={pluginView.close}>返回对话</Button>
+                    </div>
+                  )}
+                />
+              ) : null}
+              <div
+                className={styles.mainBase}
+                data-plugin-route={pluginView.route ? '' : undefined}
+                aria-hidden={pluginView.route ? true : undefined}
+              >
         <header className={styles.topbar}>
           {/* 内层单独居中: 标题与正文第一条消息左边缘对齐 (App.module.css .topbarInner) */}
           <div className={styles.topbarInner}>
             <div className={styles.topbarTitle}>
-              <span className={styles.title}>{view === 'tasks' ? '定时任务' : '会话'}</span>
-              {view === 'chat' && sessionId && <span className={styles.sessionId}>{sessionId}</span>}
+              <span className={styles.title}>{sessionTitle}</span>
+              {modelLabel !== undefined && <span className={styles.modelChip}>{modelLabel}</span>}
+              {permissionLabel !== undefined && <span className={styles.modeChip}>{permissionLabel}</span>}
             </div>
             <div className={styles.topbarRight}>
             {/* 标题栏动作位: 分享 / 导出 / 设置这类全局动作。
@@ -278,10 +567,28 @@ export function BuiltinLayout(api: LayoutApi) {
                 <LayersIcon />
               </IconButton>
             </Tooltip>
-            <span className={styles.status}>
-              <i className={`${styles.dot} ${styles[connection]}`} aria-hidden="true" />
-              {status}
-            </span>
+            {/*
+              状态岛取代原来那一行灰字「已连接」。
+              三个问题收进一个 30px 胶囊: 在不在跑 / 上下文还剩多少 / 后台任务几个;
+              悬停展开面板, 里面能直接「立即整理上下文」。详见 StatusIsland.tsx 顶部。
+            */}
+            <StatusIsland
+              connection={connection}
+              status={status}
+              busy={composer.busy}
+              theme={theme}
+              context={composer.controls?.contextStatus}
+              usage={composer.controls?.tokenUsage}
+              legacyContext={composer.controls?.context}
+              contextPending={composer.controls?.contextPending}
+              contextLoading={composer.controls?.contextLoading}
+              compact={composer.controls?.compactContext}
+              jobs={jobs}
+              toolCount={toolCount}
+              attentionCount={attention.count + (questionNotice !== undefined ? 1 : 0)}
+              needsAttention={question !== undefined || questionNotice !== undefined || attention.count > 0}
+              onAttention={attention.open}
+            />
             </div>
           </div>
         </header>
@@ -296,14 +603,24 @@ export function BuiltinLayout(api: LayoutApi) {
           </div>
         )}
 
+        <div className={styles.messagesPane}>
         <ScrollArea
           className={styles.messages}
+          data-meng-thread=""
           ref={scrollRef}
           onScroll={(event) => {
             const el = event.currentTarget
-            stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+            const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+            const atBottom = distance < 48
+            stickToBottom.current = atBottom
+            setAwayFromBottom(distance > 160)
+            if (atBottom) {
+              seenMessageIds.current = new Set(messages.map((message) => message.id))
+              setUnseenMessages(0)
+            }
           }}
         >
+          <div ref={scrollContentRef} className={styles.scrollContent}>
           {messages.length === 0 ? (
             composer.busy ? (
               /*
@@ -329,7 +646,7 @@ export function BuiltinLayout(api: LayoutApi) {
                       key={s}
                       type="button"
                       className={styles.chip}
-                      onClick={() => composer.setValue(s)}
+                      onClick={() => fillComposer(s)}
                     >
                       {s}
                     </button>
@@ -356,18 +673,32 @@ export function BuiltinLayout(api: LayoutApi) {
                   显示更早的消息 (还有 {hidden} 条)
                 </button>
               )}
-              {visible.map((message) => {
+              {visible.map((message, index) => {
+                const previousUser = [...visible.slice(0, index)].reverse().find((item) => item.role === 'user')
+                const last = index === visible.length - 1
+                const collapseCompleted = visible.slice(index + 1).some((item) => item.role === 'user')
                 // 同一份公开 props 给插件与内置兜底，避免两边字段慢慢长歪。
                 const row: MessageRowApi = {
                   message,
+                  index,
                   Slot,
                   whisper: prefs.whisper && message.id === whisperAnchorId ? waiting : null,
                   whisperDelay,
                   whisperHold,
                   autoFold: prefs.foldTools,
+                  collapseCompleted,
                   readRecord: readToolRecord,
                   readAttachment,
                   onOpenFile: openFile,
+                  ...(message.role === 'user'
+                    ? { onEditMessage: fillComposer }
+                    : {}),
+                  ...(message.role === 'assistant' && last && !composer.busy
+                    ? { onContinue: () => fillComposer('继续') }
+                    : {}),
+                  ...(message.status === 'error' && previousUser !== undefined
+                    ? { onRetry: () => fillComposer(previousUser.text) }
+                    : {}),
                 }
                 return (
                   <Slot
@@ -380,7 +711,14 @@ export function BuiltinLayout(api: LayoutApi) {
               })}
             </div>
           )}
+          </div>
         </ScrollArea>
+        {awayFromBottom && (
+          <button type="button" className={styles.jumpLatest} onClick={jumpToLatest}>
+            回到最新{unseenMessages > 0 ? ` · ${unseenMessages} 条新内容` : ''} ↓
+          </button>
+        )}
+        </div>
 
         {/* 演示入口: 真内核下审批来自后端的 approval/request 事件, 这里手动模拟 */}
         {composer.simulateApproval && !composer.approval && (
@@ -452,7 +790,7 @@ export function BuiltinLayout(api: LayoutApi) {
           data-density 让它是全界面最紧的一条。
         */}
         <footer className={styles.statusbar} data-density="compact">
-          {sessionId ? <span>会话 {sessionId.slice(0, 8)}</span> : <span>未连接</span>}
+          <span>{status}</span>
           {fixture && (
             <>
               <span className={styles.statusbarDim}>·</span>
@@ -466,7 +804,10 @@ export function BuiltinLayout(api: LayoutApi) {
         </footer>
           </>
         )}
-        </div>
+              </div>
+            </>
+          )}
+        />
       </main>
 
       {/*
@@ -482,6 +823,10 @@ export function BuiltinLayout(api: LayoutApi) {
               <FileInspector file={selectedFile} onClose={() => { setSelectedFile(undefined); plugins.close() }} />
             ) : (
               <>
+                <Slot.Tabs
+                  name="sidebar.right.pane.tab"
+                  props={{ sessionId, onOpenSettings, plugins }}
+                />
                 <Slot
                   name="right.panel"
                   props={{ sessionId, onOpenSettings, plugins }}
@@ -492,8 +837,35 @@ export function BuiltinLayout(api: LayoutApi) {
           </div>
         )}
       </div>
+
+      {fileDrag && (
+        <div className={styles.dropOverlay} aria-hidden="true">
+          <span>{fileDragCount > 1 ? `松开即可添加 ${fileDragCount} 张图片` : '松开即可添加图片'}</span>
+        </div>
+      )}
+
+      <CommandPalette commands={paletteCommands} sessions={sessions} onSelectSession={onSelectSession} />
+
+      {/* 飞行片 portal 到 body: 它在视口坐标里飞, 不能被任何滚动容器的 overflow 裁掉。 */}
+      <FlightChip plan={chip} />
     </div>
   )
+}
+
+/**
+ * 跑秒器。只在这一条消息还在流式时挂载, 卸载即清定时器 ——
+ * 全屏十几条历史消息各开一个 interval 是纯浪费。
+ */
+function LiveElapsed({ since }: { since: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const seconds = Math.max(0, Math.floor((now - since) / 1000))
+  const m = Math.floor(seconds / 60)
+  const s = seconds % 60
+  return <>{String(m).padStart(2, '0')}:{String(s).padStart(2, '0')}</>
 }
 
 /**
@@ -504,14 +876,19 @@ export function BuiltinLayout(api: LayoutApi) {
  */
 function MessageRow({
   message,
+  index = 0,
   Slot,
   whisper = null,
   whisperDelay,
   whisperHold,
   autoFold,
+  collapseCompleted = false,
   readRecord,
   readAttachment,
   onOpenFile,
+  onEditMessage,
+  onContinue,
+  onRetry,
 }: MessageRowApi) {
   if (message.role === 'system' && message.modelSwitch !== undefined) {
     const change = message.modelSwitch
@@ -539,14 +916,29 @@ function MessageRow({
 
   const isUser = message.role === 'user'
   const hasRun = !isUser && (message.steps?.length ?? 0) > 0
+  /* 「完成 · 00:12」: 这条回答花了多久。只在有 finishedAt 时画, 不拿当前时间凑数。 */
+  const elapsedMs = !isUser && message.finishedAt !== undefined && message.finishedAt > message.at
+    ? message.finishedAt - message.at
+    : undefined
+  const doneLabel = elapsedMs === undefined
+    ? undefined
+    : `${String(Math.floor(elapsedMs / 60000)).padStart(2, '0')}:${String(Math.floor((elapsedMs % 60000) / 1000)).padStart(2, '0')}`
 
   return (
-    <div className={`${styles.msg} ${isUser ? styles.msgUser : ''}`} data-message-role={message.role}>
+    <div
+      className={`${styles.msg} ${isUser ? styles.msgUser : ''}`}
+      data-message-role={message.role}
+      data-message-id={message.id}
+      style={{ '--i': index } as CSSProperties}
+    >
       <div className={styles.role}>
         <span className={isUser ? styles.avatarUser : styles.avatar}>{isUser ? '你' : '梦'}</span>
         {/* 用户的名字不再重复一遍: 头像那个「你」就是名字, 再写一次就成了「你 你」 */}
-        {!isUser && <span className={styles.roleName}>助手</span>}
+        {!isUser && <span className={styles.roleName}>梦</span>}
         <span className={styles.meta}>{formatTime(message.at)}</span>
+        {!hasRun && (message.status === 'streaming'
+          ? <span className={styles.roleLive}><i aria-hidden="true" />运行中 · <LiveElapsed since={message.at} /></span>
+          : doneLabel !== undefined && <span className={styles.roleDone}>完成 · {doneLabel}</span>)}
         {whisper && (
           <WaitBubble state={whisper} anchor="avatar" delayMs={whisperDelay} holdMs={whisperHold} />
         )}
@@ -559,6 +951,7 @@ function MessageRow({
       {hasRun && onOpenFile ? (
         <RunTimeline
           message={message}
+          collapseCompleted={collapseCompleted}
           autoFold={autoFold}
           readRecord={readRecord}
           Slot={Slot}
@@ -619,6 +1012,11 @@ function MessageRow({
           */}
           <span className={styles.errorText}>{message.error}</span>
           <span className={styles.errorActions}>
+            {onRetry !== undefined && (
+              <button type="button" className={styles.messageUtility} onClick={onRetry} title="把上一条消息放回输入框重试">
+                <RefreshIcon /> 重试
+              </button>
+            )}
             <CopyButton label="复制错误信息" text={[message.errorCode, message.error].filter(Boolean).join(': ')} />
           </span>
         </div>
@@ -626,6 +1024,17 @@ function MessageRow({
 
       {message.status !== 'streaming' && message.text && (
         <div className={styles.actions}>
+          <CopyButton label={isUser ? '复制这条消息' : '复制回复'} text={message.text} />
+          {isUser && onEditMessage !== undefined && (
+            <button type="button" className={styles.messageUtility} onClick={() => onEditMessage(message.text)} title="放回输入框重新编辑">
+              <EditIcon /> 编辑
+            </button>
+          )}
+          {!isUser && onContinue !== undefined && (
+            <button type="button" className={styles.messageUtility} onClick={onContinue} title="把“继续”放进输入框">
+              继续 →
+            </button>
+          )}
           <Slot name="conversation.actions" props={{ text: message.text }} />
         </div>
       )}

@@ -15,6 +15,7 @@
 
 import { useMemo } from 'react'
 
+import { CopyButton } from './CopyButton.tsx'
 import { linkifyText, parseMarkdown, type Block, type Inline } from './markdown.ts'
 import styles from './Markdown.module.css'
 
@@ -60,11 +61,10 @@ function BlockView({ block, caret = false }: { block: Block; caret?: boolean }) 
     case 'code':
       return (
         <div className={styles.codeBox} data-lang={block.lang ?? ''}>
-          {block.lang !== undefined && (
-            <div className={styles.codeHeader}>
-              <span className={styles.codeLang}>{block.lang}</span>
-            </div>
-          )}
+          <div className={styles.codeHeader}>
+            <span className={styles.codeLang}>{block.lang ?? '代码'}</span>
+            <CopyButton label="复制代码" text={block.text} />
+          </div>
           <pre className={styles.code}>
             <code>{block.text}</code>
           </pre>

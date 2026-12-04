@@ -36,8 +36,8 @@ export interface Config {
   timeoutMs?: number
 }
 
-const ok = (text: string): ToolResult => ({ ok: true, text })
-const fail = (error: string): ToolResult => ({ ok: false, text: '', error })
+const ok = (text: string, meta: Omit<ToolResult, 'ok' | 'text'> = {}): ToolResult => ({ ok: true, text, ...meta })
+const fail = (error: string, meta: Omit<ToolResult, 'ok' | 'text' | 'error'> = {}): ToolResult => ({ ok: false, text: '', error, ...meta })
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`
@@ -65,6 +65,38 @@ function statusLine(res: NetResponse): string {
   return `[${res.status}${tag}] ${res.contentType || '未知类型'} · ${formatBytes(res.bytes)} · ${res.url}`
 }
 
+/** Map an HTTP response to the evidence semantics consumed by the runtime. */
+export function webResultMeta(
+  status: number,
+  url: string,
+): Pick<ToolResult, 'target' | 'evidenceKey' | 'status' | 'terminalForTarget' | 'nextOptions'> {
+  const common = { target: url, evidenceKey: `web:${url}:${status}` }
+  if (status === 404 || status === 410) {
+    return {
+      ...common,
+      status: 'missing',
+      terminalForTarget: true,
+      nextOptions: ['Use a different URL or source; this URL has a definitive not-found response.'],
+    }
+  }
+  if (status === 401 || status === 403) {
+    return {
+      ...common,
+      status: 'denied',
+      terminalForTarget: true,
+      nextOptions: ['Use an accessible source or ask the user for credentials.'],
+    }
+  }
+  if (status >= 500) {
+    return {
+      ...common,
+      status: 'partial',
+      nextOptions: ['Retry once if the server may recover, otherwise use another source.'],
+    }
+  }
+  return { ...common, status: 'ok' }
+}
+
 export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const tools = ctx.get<ToolService>('tools')
   if (!tools) throw new Error('能力面 tools 未装载')
@@ -81,16 +113,21 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     // 联网工具单独一组: "这一轮不需要上网"是能提前判断的, 关掉它省下的
     // 不只是 prompt 里的几行, 还有模型点它的概率
     group: 'web',
+    scope: {
+      target: 'external',
+      access: ['read', 'network'],
+      effect: 'remote',
+      resultKind: 'evidence',
+      useFor: ['Read a known URL and preserve the fetched source text for later inspection.'],
+      notFor: ['Search the web without a URL; use the normal web/search capability instead.'],
+    },
     description:
-      '抓取一个网址并返回可读文本。用来读某个具体链接的内容。\n' +
-      '返回 = 去掉 script/样式后的开头一段 + **原文落盘的路径**。\n' +
-      '开头只是第一眼: 要精确定位某段内容, 拿返回的路径去 grep 搜关键词、read 分段读。\n' +
-      '不做搜索 —— 不知道网址时它没用。\n' +
-      '服务器返回 404/403 也算"抓取成功且结果为错误页", 不是工具故障, 别原地重试。',
+      'Fetch a known URL and return readable text. The result includes a preview and the saved source path.\n' +
+      'HTTP 4xx responses are returned as the fetched page result.',
     parameters: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: '完整网址, 必须以 http:// 或 https:// 开头' },
+        url: { type: 'string', description: 'Absolute URL beginning with http:// or https://.' },
       },
       required: ['url'],
     },
@@ -109,12 +146,36 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
       } catch (err) {
         // 只有"没连上"走到这里。此时给一句能指导下一步的话, 而不是把栈丢给模型
         if (err instanceof NetError) {
-          if (err.code === 'NET_ABORTED') return fail('抓取已被中止')
-          if (err.code === 'NET_TIMEOUT') return fail(`抓取超时: ${url}`)
-          if (err.code === 'NET_DNS') return fail(`域名解析失败 (网址可能拼错了): ${url}`)
-          if (err.code === 'NET_BAD_URL') return fail(`网址不合法: ${err.message}`)
+          const meta = {
+            target: url,
+            evidenceKey: `web:${url}:${err.code}`,
+            ...(err.code === 'NET_ABORTED' || err.code === 'NET_DNS' || err.code === 'NET_BAD_URL'
+              ? { terminalForTarget: true }
+              : {}),
+          }
+          if (err.code === 'NET_ABORTED') return fail('抓取已被中止', { ...meta, status: 'failed' })
+          if (err.code === 'NET_TIMEOUT') {
+            return fail(`抓取超时: ${url}`, {
+              ...meta, status: 'failed', nextOptions: ['Retry once, increase timeout, or use another source.'],
+            })
+          }
+          if (err.code === 'NET_DNS') {
+            return fail(`域名解析失败 (网址可能拼错了): ${url}`, {
+              ...meta, status: 'missing', nextOptions: ['Verify the host name or use another source; retrying the same URL is unlikely to help.'],
+            })
+          }
+          if (err.code === 'NET_BAD_URL') {
+            return fail(`网址不合法: ${err.message}`, {
+              ...meta, status: 'failed', nextOptions: ['Use an absolute http:// or https:// URL.'],
+            })
+          }
         }
-        return fail(`抓取失败: ${err instanceof Error ? err.message : String(err)}`)
+        return fail(`抓取失败: ${err instanceof Error ? err.message : String(err)}`, {
+          target: url,
+          status: 'failed',
+          evidenceKey: `web:${url}:fetch-error`,
+          nextOptions: ['Retry once if the failure may be transient; otherwise use another source.'],
+        })
       }
 
       const parts: string[] = [statusLine(res)]
@@ -163,7 +224,7 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
           `   要看全文或精确定位: read ${res.rel} (可带 offset) 或 grep 关键词`,
       )
 
-      return ok(parts.join('\n'))
+      return ok(parts.join('\n'), webResultMeta(res.status, res.url))
     },
   }
 

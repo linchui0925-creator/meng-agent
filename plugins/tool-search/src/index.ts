@@ -22,7 +22,7 @@ import { promisify } from 'node:util'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { sandboxRoot } from '@meng/config'
-import type { PromptService } from '@meng/prompt'
+import { hasAvailableTool, type PromptService } from '@meng/prompt'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import type { SessionService } from '@meng/session'
 import type { ToolDef, ToolResult, ToolService } from '@meng/tools'
@@ -39,10 +39,13 @@ export interface Config {
   maxEntries?: number
   /** grep 的硬预算。搜大仓库时它是最容易跑飞的那个 —— 逐文件 readFile, 没有天然上限 */
   grepTimeoutMs?: number
+  /** 宽泛搜索最多直接塞多少行/字节进模型上下文；超出后给文件分布摘要。 */
+  grepMaxInlineLines?: number
+  grepMaxInlineBytes?: number
 }
 
-const ok = (text: string): ToolResult => ({ ok: true, text })
-const fail = (error: string): ToolResult => ({ ok: false, text: '', error })
+const ok = (text: string, meta: Omit<ToolResult, 'ok' | 'text'> = {}): ToolResult => ({ ok: true, text, ...meta })
+const fail = (error: string, meta: Omit<ToolResult, 'ok' | 'text' | 'error'> = {}): ToolResult => ({ ok: false, text: '', error, ...meta })
 
 /** 不进搜索的目录 —— 体积第一, 噪音第二 */
 const IGNORE = new Set([
@@ -71,6 +74,8 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const grepMaxLineBytes = config.grepMaxLineBytes ?? 2000
   const maxEntries = config.maxEntries ?? 50_000
   const grepTimeoutMs = config.grepTimeoutMs ?? 20_000
+  const grepMaxInlineLines = config.grepMaxInlineLines ?? 80
+  const grepMaxInlineBytes = config.grepMaxInlineBytes ?? 12_000
 
   /**
    * 围栏。`outside` 来自本次调用的授权凭据 —— 用户在工作区外点过"允许"之后,
@@ -126,21 +131,33 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const defs: ToolDef[] = [
     {
       name: 'glob',
+      parallelSafe: true,
+      scope: {
+        target: 'workspace',
+        access: ['read'],
+        effect: 'none',
+        resultKind: 'evidence',
+        useFor: ['Find files by path pattern inside the workspace or an explicit allowed directory.'],
+        notFor: ['Use grep when searching file contents rather than names.'],
+      },
       description:
-        `按通配模式找文件 (支持 ** / * / ? / [] / {a,b}), 返回相对路径, 按修改时间新→旧排序, 最多 ${globMaxResults} 条。` +
-        '找"某类文件在哪"用它, 不要用它读内容',
+        `Find files whose paths match a glob pattern. Returns relative paths in modification-time order, up to ${globMaxResults} results.`,
       parameters: {
         type: 'object',
         properties: {
-          pattern: { type: 'string', description: '通配模式, 如 "packages/*/src/index.ts" 或 "**/*.test.ts"' },
-          path: { type: 'string', description: '限定子目录, 缺省为整个工作区' },
+          pattern: { type: 'string', description: 'Glob pattern, such as "packages/*/src/index.ts" or "**/*.test.ts".' },
+          path: { type: 'string', description: 'Directory scope. Defaults to the session workspace.' },
         },
         required: ['pattern'],
       },
       async handler(args, _ctx, call) {
         try {
           const pattern = String(args.pattern ?? '')
-          if (!pattern) return fail('缺参数 pattern')
+          if (!pattern) {
+            return fail('缺参数 pattern', {
+              status: 'needs-user', target: 'pattern', nextOptions: ['Provide a glob pattern.'],
+            })
+          }
           // 一个 handler 只取一次: walk 报的相对路径与后面 join 回绝对路径
           // 必须基于**同一个**根, 否则中途换根会把文件指到别处
           const root = rootOf(call?.sessionId)
@@ -157,26 +174,43 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
           }
           matched.sort((a, b) => b.mtimeMs - a.mtimeMs)
           const top = matched.slice(0, globMaxResults)
-          if (!top.length) return ok(`无匹配: ${pattern}`)
+          if (!top.length) {
+            return ok(`无匹配: ${pattern}`, {
+              status: 'ok', target: pattern, evidenceKey: `glob:${start}:${pattern}:none`, terminalForTarget: true,
+            })
+          }
           const foot = matched.length > top.length ? `\n… 匹配 ${matched.length} 条, 只显示前 ${globMaxResults} 条 — 用更具体的 pattern` : ''
-          return ok(top.map((m) => m.rel).join('\n') + foot)
+          return ok(top.map((m) => m.rel).join('\n') + foot, {
+            status: 'ok', target: start, evidenceKey: `glob:${start}:${pattern}`,
+          })
         } catch (err) {
-          return fail(`glob 失败: ${errText(err)}`)
+          return fail(`glob 失败: ${errText(err)}`, {
+            status: 'failed', target: String(args.path ?? args.pattern ?? ''),
+            nextOptions: ['Check the path scope or use a simpler glob pattern.'],
+          })
         }
       },
     },
 
     {
       name: 'grep',
+      parallelSafe: true,
+      scope: {
+        target: 'workspace',
+        access: ['read'],
+        effect: 'none',
+        resultKind: 'evidence',
+        useFor: ['Search file contents inside a bounded path or include scope.'],
+        notFor: ['Use glob when the task is only to discover file paths.'],
+      },
       description:
-        `按正则 (JS 语法) 搜索文件内容, 返回 路径:行号:内容, 最多 ${grepMaxMatches} 条命中。` +
-        '适合"这个函数在哪定义/谁在调用"这类问题',
+        `Search file contents with a regular expression. Returns matching lines with path and line number, up to ${grepMaxMatches} matches. Narrow path/include before searching; broad results are compacted into a file summary to protect context.`,
       parameters: {
         type: 'object',
         properties: {
-          pattern: { type: 'string', description: '正则表达式 (JS 语法)' },
-          path: { type: 'string', description: '限定子目录, 缺省为整个工作区' },
-          include: { type: 'string', description: '只搜匹配此 glob 的文件, 如 "*.ts"' },
+          pattern: { type: 'string', description: 'Regular expression using JavaScript syntax.' },
+          path: { type: 'string', description: 'File or directory scope. Defaults to the session workspace.' },
+          include: { type: 'string', description: 'Restrict the search to files matching this glob, such as "*.ts".' },
         },
         required: ['pattern'],
       },
@@ -189,12 +223,19 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
       async handler(args, _ctx, call) {
         try {
           const pattern = String(args.pattern ?? '')
-          if (!pattern) return fail('缺参数 pattern')
+          if (!pattern) {
+            return fail('缺参数 pattern', {
+              status: 'needs-user', target: 'pattern', nextOptions: ['Provide a regular expression.'],
+            })
+          }
           let re: RegExp
           try {
             re = new RegExp(pattern)
           } catch {
-            return fail(`非法正则: ${pattern}`)
+            return fail(`非法正则: ${pattern}`, {
+              status: 'needs-user', target: pattern, terminalForTarget: true,
+              nextOptions: ['Correct the regular expression syntax.'],
+            })
           }
           const root = rootOf(call?.sessionId)
           const start = fence(args.path, root, call?.grants?.outside === true)
@@ -205,9 +246,15 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
           const rgHits = await grepWithRipgrep(start, base, pattern, args.include, call?.signal)
           if (rgHits !== undefined) {
             const top = rgHits.slice(0, grepMaxMatches)
-            if (!top.length) return ok(`无匹配: ${pattern}`)
+            if (!top.length) {
+              return ok(`无匹配: ${pattern}`, {
+                status: 'ok', target: start, evidenceKey: `grep:${start}:${pattern}:none`, terminalForTarget: true,
+              })
+            }
             const foot = rgHits.length >= grepMaxMatches ? `\n… 命中数已达上限 ${grepMaxMatches} — 缩小 pattern/path/include` : ''
-            return ok(top.join('\n') + foot)
+            return ok(compactGrepHits(top, grepMaxInlineLines, grepMaxInlineBytes) + foot, {
+              status: 'ok', target: start, evidenceKey: `grep:${start}:${pattern}`,
+            })
           }
           const hits: string[] = []
           for (const rel of walk(start, base)) {
@@ -215,7 +262,10 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
             // 被叫停时把**已经搜到的**还回去: 部分结果比空结果有用,
             // 而且模型能从"搜了一半被停"读出"该缩小范围了"
             if (call?.signal?.aborted) {
-              return fail(`已中止: 收到停止信号时已搜到 ${hits.length} 条命中 (结果不完整)`)
+              return fail(`已中止: 收到停止信号时已搜到 ${hits.length} 条命中 (结果不完整)`, {
+                status: 'partial', target: start, evidenceKey: `grep:${start}:${pattern}:aborted`,
+                nextOptions: ['Resume with a narrower path or pattern if more evidence is needed.'],
+              })
             }
             if (include && !include.test(rel) && !include.test(rel.split('/').pop() ?? '')) continue
             let text: string
@@ -231,11 +281,20 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
               if (re.test(line)) hits.push(`${rel}:${i + 1}:${trimLine(line, grepMaxLineBytes)}`)
             }
           }
-          if (!hits.length) return ok(`无匹配: ${pattern}`)
+          if (!hits.length) {
+            return ok(`无匹配: ${pattern}`, {
+              status: 'ok', target: start, evidenceKey: `grep:${start}:${pattern}:none`, terminalForTarget: true,
+            })
+          }
           const foot = hits.length >= grepMaxMatches ? `\n… 命中数已达上限 ${grepMaxMatches} — 缩小 pattern/path/include` : ''
-          return ok(hits.join('\n') + foot)
+          return ok(compactGrepHits(hits, grepMaxInlineLines, grepMaxInlineBytes) + foot, {
+            status: 'ok', target: start, evidenceKey: `grep:${start}:${pattern}`,
+          })
         } catch (err) {
-          return fail(`grep 失败: ${errText(err)}`)
+          return fail(`grep 失败: ${errText(err)}`, {
+            status: 'failed', target: String(args.path ?? args.pattern ?? ''),
+            nextOptions: ['Check the path scope, include filter, or regular expression.'],
+          })
         }
       },
     },
@@ -246,18 +305,50 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     ctx.effect(() => prompt.section({
       id: 'tool:glob',
       order: 103,
-      render: () => '找文件用 glob，不要用 bash ls/find。知道大致目录时带 path；pattern 不带路径分隔符会匹配整个工作区。',
+      render: (_ctx, input) => hasAvailableTool(input, ['glob'])
+        ? 'glob: find files by path pattern within an explicit directory scope.'
+        : '',
     })),
     ctx.effect(() => prompt.section({
       id: 'tool:grep',
       order: 104,
-      render: () => '搜内容用 grep，不要用 bash grep/rg。优先带 path 或 include 缩小范围；命中后再用 read 看上下文。',
+      render: (_ctx, input) => hasAvailableTool(input, ['grep'])
+        ? 'grep: search file contents within an explicit path or include scope.'
+        : '',
     })),
   ]
   return () => {
     for (const off of disposers.reverse()) off()
     for (const off of promptDisposers.reverse()) off()
   }
+}
+
+/**
+ * Broad regex searches can return thousands of unrelated lines. Keep the model's
+ * context focused: show a bounded set of matches plus a per-file distribution,
+ * which is enough to choose the next exact read or narrow the search.
+ */
+export function compactGrepHits(hits: readonly string[], maxLines: number, maxBytes: number, limit = 20): string {
+  const joined = hits.join('\n')
+  if (hits.length <= maxLines && Buffer.byteLength(joined) <= maxBytes) return joined
+  const counts = new Map<string, number>()
+  for (const hit of hits) {
+    const path = hit.slice(0, Math.max(0, hit.indexOf(':') >= 0 ? hit.indexOf(':') : hit.length)) || '(unknown)'
+    counts.set(path, (counts.get(path) ?? 0) + 1)
+  }
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  const inline = Math.min(limit, maxLines, hits.length)
+  return [
+    `Broad search: ${hits.length} matching lines across ${counts.size} files; ${joined.length} chars total.`,
+    `Showing the first ${inline} matching lines and the top ${Math.min(limit, ranked.length)} files by match count.`,
+    '',
+    ...hits.slice(0, inline),
+    '',
+    'Files with matches:',
+    ...ranked.slice(0, limit).map(([path, count]) => `- ${path}: ${count}`),
+    '',
+    'Narrow path/include or read one specific file before editing.',
+  ].join('\n')
 }
 
 /**

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parse } from 'yaml'
 import type { ValidationResult } from './types.ts'
+import { validateReplaces } from '@meng/core'
 import { validateMengExtensions } from './manifest.ts'
 
 interface Manifest {
@@ -84,6 +85,10 @@ export function validatePlugin(directory: string, options: { built?: boolean } =
   const extensions = validateMengExtensions(pkg as Record<string, unknown>, dir)
   errors.push(...extensions.errors)
   warnings.push(...extensions.warnings)
+  // 替换声明写错必须在打包前就拦住: 装上才发现 = 用户白装一次。
+  const replaces = validateReplaces((pkg as { meng?: { replaces?: unknown } }).meng?.replaces)
+  errors.push(...replaces.errors)
+  warnings.push(...replaces.warnings)
   if (!existsSync(join(dir, 'README.md'))) warnings.push('建议补充 README.md')
   return { ok: errors.length === 0, errors, warnings }
 }

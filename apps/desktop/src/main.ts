@@ -7,7 +7,7 @@
  */
 
 import { existsSync } from 'node:fs'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { delimiter, join } from 'node:path'
 
 import { app, BrowserWindow, desktopCapturer, ipcMain, screen, systemPreferences } from 'electron'
 import { desktopFaces } from '@meng/platform/desktop'
@@ -28,38 +28,6 @@ let quitting = false
 
 function preloadPath(): string {
   return join(app.getAppPath(), 'preload.cjs')
-}
-
-function looksLikeDreamWorkspace(path: string): boolean {
-  return existsSync(join(path, 'apps', 'desktop', 'package.json'))
-    && existsSync(join(path, 'apps', 'web', 'package.json'))
-    && existsSync(join(path, 'packages', 'session', 'package.json'))
-}
-
-/**
- * 没选工作区时，梦默认回到自己的源码目录。
- *
- * 开发态在 apps/desktop；打包态在 .app/Contents/Resources/app。
- * 不写死某一个绝对路径，而是从应用位置向上找 Dream monorepo 标记，
- * 这样同一份包从仓库内或 /Applications 启动都能找到正确目录。
- */
-function defaultWorkspace(): string | undefined {
-  const explicit = (process.env['MENG_DEFAULT_WORKSPACE'] ?? process.env['MENG_WORKSPACE'] ?? '').trim()
-  if (explicit && looksLikeDreamWorkspace(resolve(explicit))) return resolve(explicit)
-
-  let current = resolve(app.getAppPath())
-  for (let depth = 0; depth < 12; depth++) {
-    if (looksLikeDreamWorkspace(current)) return current
-    const parent = dirname(current)
-    if (parent === current) break
-    current = parent
-  }
-
-  const cwd = process.cwd()
-  if (looksLikeDreamWorkspace(cwd)) return resolve(cwd)
-
-  const documents = join(app.getPath('documents'), '梦')
-  return looksLikeDreamWorkspace(documents) ? documents : undefined
 }
 
 function firstExisting(candidates: Array<string | undefined>): string | undefined {
@@ -252,6 +220,7 @@ async function startKernel(onStage?: (stage: string) => void): Promise<void> {
   kernel = await bootKernel({
     web: true,
     dataDir: join(app.getPath('userData'), 'data'),
+    launchRoot: join(app.getPath('userData'), 'launch-root'),
     patches: [providersPatch(), mockPatch()],
     setup(ctx) {
       ctx.set('platform', desktopFaces({ preload: preloadPath() }))
@@ -359,12 +328,6 @@ async function main(): Promise<void> {
     }
   }
   process.env.PATH = pathParts.join(delimiter)
-
-  const workspace = defaultWorkspace()
-  if (workspace) {
-    process.env.MENG_DEFAULT_WORKSPACE = workspace
-    process.env.MENG_WORKSPACE = workspace
-  }
 
   if (!app.requestSingleInstanceLock()) {
     app.quit()

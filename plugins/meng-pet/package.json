@@ -1,0 +1,77 @@
+{
+  "name": "@meng/plugin-meng-pet",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "「梦」本人的桌宠：住在屏幕角落的小梦，随呼吸起伏、偶尔眨眼，被拖到哪就待在哪。模型可以调用 meng-pet_say 让她说话。",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "client",
+    "meng.patch.yml",
+    "README.md",
+    "adapter.manifest.yml"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && vite build",
+    "test": "node --experimental-strip-types test/pet.ts && node --experimental-strip-types test/contract.ts"
+  },
+  "peerDependencies": {
+    "@meng/core": ">=0.0.0"
+  },
+  "devDependencies": {
+    "@meng/core": "workspace:*",
+    "@meng/modules": "workspace:*",
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "react": "^19.3.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.0"
+  },
+  "meng": {
+    "plugin": {
+      "apiVersion": 1,
+      "id": "meng-pet",
+      "patch": "./meng.patch.yml"
+    },
+    "client": {
+      "platforms": [
+        "web",
+        "desktop",
+        "mobile"
+      ],
+      "immediately": false,
+      "slots": [
+        "shell.overlay"
+      ]
+    },
+    "adapter": {
+      "kind": "ui",
+      "source": "@meng/plugin-meng-pet"
+    },
+    "compatibility": {
+      "host": ">=0.1.0 <1.0.0",
+      "platforms": [
+        "web",
+        "desktop"
+      ]
+    },
+    "permissions": {
+      "network": [],
+      "fs": [],
+      "exec": false
+    }
+  }
+}

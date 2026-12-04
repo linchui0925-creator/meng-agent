@@ -23,10 +23,17 @@ interface ClientContextLike {
   get(name: string): unknown
 }
 
+interface TransportLike {
+  invoke<T = unknown>(op: string, payload?: Record<string, unknown>): Promise<T>
+}
+
+export type SidebarFeatureInvoke = <T = unknown>(op: string, payload?: Record<string, unknown>) => Promise<T>
+
 export interface SidebarFeatureViewProps {
   pluginId: string
   route: string
   close: () => void
+  invoke: SidebarFeatureInvoke
 }
 
 export interface SidebarFeature {
@@ -51,8 +58,8 @@ export function defineSidebarFeature(feature: SidebarFeature): SidebarFeature {
 
 /**
  * 功能型侧栏插件的一行式装配：
- * - 在 sidebar.utility 注册入口；
- * - 在 plugin.view 注册对应 UI 路由；
+ * - 在 sidebar.panellist 注册入口；
+ * - 在 main 注册对应主面板路由；
  * - 注入局部样式并返回统一 disposer。
  *
  * 这里不做业务 UI。业务组件由 feature.view 提供，只负责页面正文。
@@ -61,6 +68,10 @@ export function mountSidebarFeature(ctx: ClientContextLike, input: MountSidebarF
   const slots = ctx.get('slots') as SlotsLike | undefined
   if (!slots) throw new Error(`${input.id} 需要 slots 能力面`)
   const route = input.feature.route?.trim() || input.id
+  const transport = ctx.get('transport') as TransportLike | undefined
+  const invoke: SidebarFeatureInvoke = transport?.invoke
+    ? (op, payload) => transport.invoke(op, payload)
+    : async () => { throw new Error(`${input.id} needs the transport capability`) }
 
   const style = document.createElement('style')
   style.dataset.plugin = input.id
@@ -106,7 +117,7 @@ export function mountSidebarFeature(ctx: ClientContextLike, input: MountSidebarF
         </header>
         <ScrollArea className={styles.content}>
           <div className={styles.inner}>
-            <View pluginId={input.id} route={route} close={close} />
+            <View pluginId={input.id} route={route} close={close} invoke={invoke} />
           </div>
         </ScrollArea>
       </section>
@@ -114,19 +125,17 @@ export function mountSidebarFeature(ctx: ClientContextLike, input: MountSidebarF
   }
 
   const offSidebar = slots.register(input.id, {
-    name: 'sidebar.utility',
+    name: 'sidebar.panellist',
     component: SidebarEntry,
     order: input.feature.order ?? 900,
     meta: { label: input.feature.title, route, origin: 'external' },
   })
   const offView = slots.register(input.id, {
-    name: 'plugin.view',
+    name: 'main',
     component: FeaturePage,
     priority: input.feature.order ?? 0,
+    select: (owner: Record<string, unknown>) => owner.route === route ? { route } : null,
     meta: { label: input.feature.title, route, origin: 'external' },
-    select: (owner) => owner && typeof owner === 'object' && (owner as { route?: unknown }).route === route
-      ? owner
-      : null,
   })
 
   return () => {

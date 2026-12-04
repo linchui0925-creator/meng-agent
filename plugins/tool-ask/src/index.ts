@@ -25,22 +25,29 @@ export function apply(ctx: Ctx): Disposer {
 
   const def: ToolDef = {
     name: 'ask_user_question',
+    scope: {
+      target: 'state',
+      access: ['read'],
+      effect: 'none',
+      resultKind: 'answer',
+      useFor: ['Ask the user for a decision or information that only the user can provide.'],
+      notFor: ['Do not ask when the workspace or tools can answer the question directly.'],
+    },
     description:
-      '向用户提问并等待回答。信息不足、有多种做法需要用户选择时用 —— ' +
-      '不要替用户猜。给出 choices 时用户可以点选; 问题要具体、一次只问一件事',
+      'Ask the user a question and wait for the answer. Use it when the decision belongs to the user or missing information blocks progress. Provide choices when there is a small set of valid options.',
     parameters: {
       type: 'object',
       properties: {
-        question: { type: 'string', description: '要问的问题, 具体且一次只问一件' },
+        question: { type: 'string', description: 'A specific question about one decision.' },
         choices: {
           type: 'array',
-          description: '可选项 (建议 2-4 个)。不给则用户自由输入',
+          description: 'Optional choices, usually 2-4. Omit to allow free-form input.',
           items: {
             type: 'object',
             properties: {
-              key: { type: 'string', description: '选项标识, 回答里返回它' },
-              label: { type: 'string', description: '给用户看的选项文字' },
-              description: { type: 'string', description: '选项的补充说明' },
+              key: { type: 'string', description: 'Stable choice id returned in the answer.' },
+              label: { type: 'string', description: 'User-facing choice label.' },
+              description: { type: 'string', description: 'Optional explanation of the choice.' },
             },
             required: ['key', 'label'],
           },
@@ -51,7 +58,9 @@ export function apply(ctx: Ctx): Disposer {
 
     async handler(args, _ctx, call) {
       const question = String(args.question ?? '').trim()
-      if (!question) return { ok: false, text: '', error: '缺参数 question' }
+      if (!question) {
+        return { ok: false, text: '', error: '缺参数 question', status: 'needs-user', target: 'question' }
+      }
 
       const rawChoices = Array.isArray(args.choices) ? args.choices : []
       const choices: QuestionChoice[] = []
@@ -77,10 +86,14 @@ export function apply(ctx: Ctx): Disposer {
       })
 
       if (resolution.outcome === 'timeout') {
-        return { ok: false, text: '', error: '提问超时, 用户没有回答 —— 按自己的最佳判断继续, 并说明这是未确认的' }
+        return {
+          ok: false, text: '', error: '提问超时, 用户没有回答 —— 按自己的最佳判断继续, 并说明这是未确认的',
+          status: 'needs-user', target: question,
+          nextOptions: ['Continue with the best available assumption and state that it is unconfirmed.'],
+        }
       }
       if (resolution.outcome === 'aborted') {
-        return { ok: false, text: '', error: '轮次已被用户中止' }
+        return { ok: false, text: '', error: '轮次已被用户中止', status: 'failed', target: question, terminalForTarget: true }
       }
       if (resolution.outcome === 'failed') {
         // 失败不是用户答案。用 JSON 把原因直接交给模型，方便它重问或降级处理。
@@ -88,10 +101,15 @@ export function apply(ctx: Ctx): Disposer {
           ok: false,
           text: '',
           error: JSON.stringify({ ok: false, error: resolution.error ?? '用户回答提交失败' }),
+          status: 'failed', target: question,
+          nextOptions: ['Retry the question or continue with a clearly stated assumption.'],
         }
       }
       if (resolution.answer === undefined) {
-        return { ok: false, text: '', error: `用户未给出回答 (${resolution.outcome})` }
+        return {
+          ok: false, text: '', error: `用户未给出回答 (${resolution.outcome})`,
+          status: 'needs-user', target: question,
+        }
       }
       // 把 key 翻译回 label, 模型看到的回答和用户看到的选择是同一份语言
       const picked = choices.find((c) => c.key === resolution.answer)

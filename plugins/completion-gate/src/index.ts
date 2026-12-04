@@ -24,9 +24,13 @@ export function apply(ctx: Ctx): Disposer {
   const session = ctx.get<SessionService>('session')
   const prompt = ctx.get<PromptService>('prompt')
   if (!session || !prompt) throw new Error('completion-gate 需要 session / prompt')
-  return prompt.section({
+  // memory 统一投影 <runtime-state>；本插件只作为未装 memory 时的兼容回退。
+  if (ctx.get('memory')) return () => {}
+  return prompt.runtimeSection({
     id: 'task/completion-advisory',
     order: 146,
-    render: (_ctx, input) => input?.sessionId ? renderCompletionAdvisory(session.read(input.sessionId)) : '',
+    render: (renderCtx, input) => renderCtx.get('memory') || !input?.sessionId
+      ? ''
+      : renderCompletionAdvisory(session.read(input.sessionId)),
   })
 }

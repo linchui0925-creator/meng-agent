@@ -36,13 +36,13 @@ export function SettingsView(props: SettingsViewApi) {
    * 将来加一个「实验」组, 壳不用改。
    */
   const groups = useMemo(() => {
-    const out: Array<{ name: string; items: SectionEntry[] }> = []
+    const byName = new Map<string, SectionEntry[]>()
     for (const s of visible) {
-      const last = out[out.length - 1]
-      if (last && last.name === s.group) last.items.push(s)
-      else out.push({ name: s.group, items: [s] })
+      const items = byName.get(s.group)
+      if (items) items.push(s)
+      else byName.set(s.group, [s])
     }
-    return out
+    return [...byName.entries()].map(([name, items]) => ({ name, items }))
   }, [visible])
 
   /**

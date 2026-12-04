@@ -14,7 +14,7 @@
     "meng.patch.yml"
   ],
   "scripts": {
-    "test": "node --experimental-strip-types test/task-router.ts"
+    "test": "for f in test/*.ts; do node --experimental-strip-types \"$f\" || exit 1; done"
   },
   "dependencies": {
     "@meng/core": "workspace:*",

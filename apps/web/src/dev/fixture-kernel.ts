@@ -57,7 +57,7 @@ function script(name: FixtureName, sessionId: string, runId: string): Draft[] {
     return [
       ...head,
       ...CHUNKS.map((delta) => ({ type: 'llm/chunk', sessionId, runId, payload: { delta, runId } })),
-      { type: 'llm/completed', sessionId, runId, payload: { text: REPLY_TEXT, runId, usage: { in: 12, out: 26 } } },
+      { type: 'llm/completed', sessionId, runId, payload: { text: REPLY_TEXT, runId, usage: { in: 12, out: 26, cacheReadTokens: 48, cacheWriteTokens: 24 } } },
       ...tail,
     ]
   }

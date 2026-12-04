@@ -129,8 +129,9 @@ export interface Message {
   /**
    * 这一轮的 token 用量（`llm/completed` 的 `usage`）。
    * 缺 = 内核没报（不是 0）。输入框那格上下文用量用它, 缺就不画那一格。
+   * `in` 是**未命中缓存的输入**；缓存命中和写入单独记录，避免重复计数。
    */
-  usage?: { in: number; out?: number }
+  usage?: MessageUsage
   /** status=error 时给人看的说明 */
   error?: string
   /** 机器可读的错误码。界面显示 error, 日志与排查看这个 */
@@ -141,6 +142,18 @@ export interface Message {
 function field<T>(payload: unknown, key: string): T | undefined {
   if (typeof payload !== 'object' || payload === null) return undefined
   return (payload as Record<string, T>)[key]
+}
+
+/** 一次模型调用的真实用量；字段缺 = 供应商没报。 */
+export interface MessageUsage {
+  /** 未命中缓存的输入 token */
+  in: number
+  out?: number
+  cacheRead?: number
+  cacheWrite?: number
+  reasoning?: number
+  /** 最近一次模型调用的完整输入量；用于上下文占用兜底，不被工具轮累计值污染。 */
+  lastInput?: number
 }
 
 function textOf(payload: unknown, key: string): string {
@@ -373,9 +386,33 @@ export function project(events: readonly StreamEvent[]): Message[] {
          * 用量。**只有内核真的报了才记** —— 输入框那格"用了多少 token"就靠它,
          * 编一个默认值会让用户拿它判断"还能不能再塞一段长代码"。
          */
-        const usage = field<{ in?: unknown; out?: unknown }>(payload, 'usage')
-        if (usage !== undefined && typeof usage.in === 'number' && Number.isFinite(usage.in)) {
-          target.usage = { in: usage.in, ...(typeof usage.out === 'number' ? { out: usage.out } : {}) }
+        const usage = field<Record<string, unknown>>(payload, 'usage')
+        const number = (key: string): number | undefined => {
+          const value = usage?.[key]
+          return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+        }
+        // 新内核用 TokenUsage 的 camelCase；fixture / 旧事件仍支持 in/out。
+        const input = number('inputTokens') ?? number('in')
+        if (input !== undefined) {
+          const output = number('outputTokens') ?? number('out')
+          const cacheRead = number('cacheReadTokens')
+          const cacheWrite = number('cacheWriteTokens')
+          const reasoningTokens = number('reasoningTokens')
+          const previous = target.usage
+          const add = (left: number | undefined, right: number | undefined): number | undefined =>
+            left === undefined && right === undefined ? undefined : (left ?? 0) + (right ?? 0)
+          const outputTotal = add(previous?.out, output)
+          const cacheReadTotal = add(previous?.cacheRead, cacheRead)
+          const cacheWriteTotal = add(previous?.cacheWrite, cacheWrite)
+          const reasoningTotal = add(previous?.reasoning, reasoningTokens)
+          target.usage = {
+            in: (previous?.in ?? 0) + input,
+            ...(outputTotal === undefined ? {} : { out: outputTotal }),
+            ...(cacheReadTotal === undefined ? {} : { cacheRead: cacheReadTotal }),
+            ...(cacheWriteTotal === undefined ? {} : { cacheWrite: cacheWriteTotal }),
+            ...(reasoningTotal === undefined ? {} : { reasoning: reasoningTotal }),
+            lastInput: input + (cacheRead ?? 0) + (cacheWrite ?? 0),
+          }
         }
         break
       }

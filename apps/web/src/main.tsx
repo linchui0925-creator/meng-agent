@@ -13,6 +13,7 @@
  */
 
 import '@meng/ui/tokens.css'
+import './app/motion.global.css'
 
 import * as React from 'react'
 import { StrictMode, useCallback, useRef, useState } from 'react'
@@ -40,6 +41,7 @@ import * as MengWebReact from '@meng/web-react'
 import { AppRoot, TransportProvider } from '@meng/web-react'
 
 import { App } from './app/App.tsx'
+import { cleanTestQueryForRuntime, fixtureRefreshTarget } from './app/boot-params.ts'
 import { CrashBomb, CrashBoundary, FallbackShell, shouldBootSafe } from './app/FallbackShell.tsx'
 import { DEMO_PLUGIN_ID, demoRuntime } from './app/demo-plugin.tsx'
 import { DEMO_SKIN_ID, demoSkinRuntime } from './app/demo-skin-plugin.tsx'
@@ -85,13 +87,22 @@ const SLOT_DEFS: Array<[string, SlotDef]> = [
   ['sidebar.footer', { kind: 'list', scope: 'root' }],
   ['sidebar.nav', { kind: 'list', scope: 'root' }],
   ['sidebar.utility', { kind: 'list', scope: 'root' }],
+  // 功能型插件的标准左侧入口。sidebar.utility / sidebar.nav 是旧版兼容位。
+  ['sidebar.panellist', { kind: 'list', scope: 'root' }],
   // 功能型插件的标准页面路由出口；插件通过 @meng/ui 的一行 helper 自动注册。
+  ['main', { kind: 'chain', scope: 'root' }],
   ['plugin.view', { kind: 'chain', scope: 'root' }],
   // 新会话空屏、输入建议下方。插件可放一张轻量入口卡，不抢输入框。
   ['home.actions', { kind: 'list', scope: 'session-maybe' }],
   // 右侧第三栏。与内置插件状态面板并列，插件可贡献自己的紧凑面板。
   ['right.panel', { kind: 'list', scope: 'root' }],
+  // 右侧栏的标准标签页入口；right.panel 保留给旧插件。
+  ['sidebar.right.pane.tab', { kind: 'list', scope: 'root' }],
   ['conversation.actions', { kind: 'list', scope: 'session' }],
+  // 对话区装饰层：纯视觉/环境效果放这里，不占消息流布局。
+  ['conversation.decorations', { kind: 'list', scope: 'session' }],
+  // 覆盖整个壳的悬浮 UI（宠物、悬浮球、全局提示）。
+  ['shell.overlay', { kind: 'list', scope: 'root' }],
 
   /* ── F2b 扩容的一批 (5 个) ──
    *
@@ -555,6 +566,12 @@ async function bootstrap(report: (entries: EntryState[]) => void): Promise<Boote
     await disposeShell()
   }
 
+  // 本次启动已经消费完测试参数；把地址恢复成真实入口，下一次刷新不再重放测试。
+  const cleanUrl = cleanTestQueryForRuntime(location.href, navigator.webdriver === true)
+  if (cleanUrl !== undefined && cleanUrl !== location.href) {
+    history.replaceState(history.state, '', cleanUrl)
+  }
+
   // dev 出口: 浏览器验收脚本用它做 invalidate / 重新装载 / 断网
   Object.assign(window, { __meng: { modules, slots, ctx, transport, handle } })
 
@@ -636,12 +653,19 @@ function WebApp() {
 const root = document.getElementById('root')
 if (!root) throw new Error('web: #root 不存在')
 
-createRoot(root).render(
-  <StrictMode>
-    {/* 宿主最后一道闸: 里面任何东西渲染期崩了, 都不许变成白屏。
-        包在 WebApp 外面而不是 App 里面 —— 连加载页崩了也要兜住。 */}
-    <CrashBoundary fallback={<FallbackShell />}>
-      <WebApp />
-    </CrashBoundary>
-  </StrictMode>,
-)
+const navigationEntry = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
+const navigationType = navigationEntry?.type ?? 'navigate'
+const fixtureRefresh = fixtureRefreshTarget(location.href, navigationType, navigator.webdriver === true)
+if (fixtureRefresh !== undefined) {
+  location.replace(fixtureRefresh)
+} else {
+  createRoot(root).render(
+    <StrictMode>
+      {/* 宿主最后一道闸: 里面任何东西渲染期崩了, 都不许变成白屏。
+          包在 WebApp 外面而不是 App 里面 —— 连加载页崩了也要兜住。 */}
+      <CrashBoundary fallback={<FallbackShell />}>
+        <WebApp />
+      </CrashBoundary>
+    </StrictMode>,
+  )
+}

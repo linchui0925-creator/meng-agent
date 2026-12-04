@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { create as createTar, extract as extractTar, list as listTar } from 'tar'
+import { parse as parseYaml } from 'yaml'
 import { createContext, runInvariants, StatusGraph, type ToolServiceLike } from './runtime.ts'
+import { declaredKeysOf } from './replaces.ts'
 import { buildPlugin } from './build.ts'
 import type { PackResult, VerifyResult } from './types.ts'
 import { validatePlugin } from './validate.ts'
@@ -85,11 +87,46 @@ function pathIsAbsolute(value: string): boolean {
   return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
 }
 
+/**
+ * 隔离校验里的替换批准。
+ *
+ * 这里的 ctx 是全新的, 没有任何"原主"可顶; 校验要回答的是"这个包自己能不能干净地装起来",
+ * 不是"用户批没批准"。批准由安装闸门 (`assertReplacesApproved`) 和真实装载负责。
+ * 声明写错 / 自己顶自己 / 同一个资源键声明两次, 装载器照样会拒 —— 那些跟批准无关。
+ */
+function isolationApprovals(dir: string, packageName: string, pluginId: string): Record<string, string[]> {
+  const keys = [...declaredKeysOf(dir)]
+  if (keys.length === 0) return {}
+  const owners = new Set<string>([packageName, pluginId].filter((item) => typeof item === 'string' && item.trim() !== ''))
+  try {
+    collectRowKeys(parseYaml(readFileSync(join(dir, 'meng.patch.yml'), 'utf8')), owners)
+  } catch {
+    // 清单读不到就只按包名 / 插件 id 给; 装载器自己会报清单错误。
+  }
+  const approvals: Record<string, string[]> = {}
+  for (const owner of owners) approvals[owner] = keys
+  return approvals
+}
+
+/** 把清单里出现过的所有 id / name 收进集合 (多给几个键无害: 只有这份清单的行会用到)。 */
+function collectRowKeys(value: unknown, out: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectRowKeys(item, out)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if ((key === 'id' || key === 'name') && typeof item === 'string' && item.trim()) out.add(item.trim())
+    else collectRowKeys(item, out)
+  }
+}
+
 export async function verifyPlugin(directory: string): Promise<VerifyResult> {
   const dir = resolve(directory)
   const report = validatePlugin(dir)
   if (!report.ok) return { ok: false, details: report.errors }
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+    name?: string
     main: string
     meng: { plugin: { id: string } }
   }
@@ -117,7 +154,9 @@ export async function verifyPlugin(directory: string): Promise<VerifyResult> {
   const details: string[] = []
   try {
     const { loadPatch } = await import('@meng/core/loader')
-    await loadPatch(ctx, graph, join(dir, 'meng.patch.yml'))
+    await loadPatch(ctx, graph, join(dir, 'meng.patch.yml'), {
+      approvals: isolationApprovals(dir, pkg.name ?? '', pkg.meng.plugin.id),
+    })
     const status = graph.get(pkg.meng.plugin.id)
     details.push(`装载状态: ${status?.status ?? 'missing'}`)
     if (status?.status !== 'active') return { ok: false, details: [...details, status?.error ?? '插件未激活'] }

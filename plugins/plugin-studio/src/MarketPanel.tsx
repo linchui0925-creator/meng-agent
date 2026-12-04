@@ -58,6 +58,15 @@ interface Installed {
   enabled: boolean
 }
 
+interface ReplaceConflict {
+  key: string
+  kind: 'capability' | 'tool' | 'prompt-section' | 'policy' | 'plugin'
+  target: string
+  reason?: string
+  currentProvider?: string
+  approved: boolean
+}
+
 interface LibraryPlugin extends Installed {
   id: string
   packageName: string
@@ -66,6 +75,17 @@ interface LibraryPlugin extends Installed {
   restartRequired: boolean
   configurable: boolean
   client: boolean
+  /** 这个插件声明要顶替谁 + 用户批没批准。后端 library() 给的。 */
+  replaces?: ReplaceConflict[]
+}
+
+interface ApprovalRequest {
+  action: 'install' | 'enable'
+  title: string
+  message: string
+  conflicts: ReplaceConflict[]
+  cancelText: string
+  retry: (keys: string[]) => Promise<void>
 }
 
 type LayoutMode = 'cards' | 'rows' | 'split'
@@ -121,6 +141,20 @@ const EMPTY_SUMMARY: TelemetrySummary = {
   byPlugin: {},
 }
 
+interface InstallReply {
+  name?: string
+  version?: string
+  status?: string
+  packageName?: string
+  conflicts?: ReplaceConflict[]
+}
+
+interface SetReply {
+  status?: string
+  packageName?: string
+  conflicts?: ReplaceConflict[]
+}
+
 const TABS = [
   { id: 'discover', label: '插件库' },
   { id: 'publishers', label: '发布者' },
@@ -152,6 +186,7 @@ export function MarketPanel({ transport }: { transport?: Transport }) {
   const [updates, setUpdates] = useState<Update[]>([])
   const [restartPrompt, setRestartPrompt] = useState<RestartRequest | null>(null)
   const [restarting, setRestarting] = useState(false)
+  const [approval, setApproval] = useState<ApprovalRequest | null>(null)
 
   const [publisherId, setPublisherId] = useState('')
   const [publisherName, setPublisherName] = useState('')
@@ -244,20 +279,33 @@ export function MarketPanel({ transport }: { transport?: Transport }) {
     }
   }
 
-  async function install(pluginId: string, version?: string) {
+  async function install(pluginId: string, version?: string, approveReplaces?: string[]) {
     if (!transport) return
-    const label = version ? `${pluginId}@${version}` : pluginId
     setBusy(`install:${pluginId}`)
     setOutput('')
     try {
-      const result = await transport.invoke<{ name: string; version: string }>('pluginMarket.install', {
+      const result = await transport.invoke<InstallReply>('pluginMarket.install', {
         ...sourcePayload,
         pluginId,
         ...(version ? { version } : {}),
         channel,
         rolloutKey,
         confirm: true,
+        ...(approveReplaces?.length ? { approveReplaces } : {}),
       })
+      // 后端闸门: 有替换声明没批准 = 一个字节都没装, 回来问用户。
+      if (result.status === 'needs-approval') {
+        setApproval({
+          action: 'install',
+          title: `「${pluginId}」要顶替现有功能`,
+          message: '装上以后它会接管下面这些原本由别的插件提供的能力。取消就什么都不装。',
+          conflicts: result.conflicts ?? [],
+          cancelText: `已取消安装 ${pluginId}，什么都没装`,
+          retry: (keys) => install(pluginId, version, keys),
+        })
+        setOutput(`${pluginId} 需要你确认替换后才能安装`)
+        return
+      }
       setOutput(`已安装 ${result.name}@${result.version}`)
       await reloadDashboard()
       setRestartPrompt({
@@ -271,16 +319,62 @@ export function MarketPanel({ transport }: { transport?: Transport }) {
     }
   }
 
-  async function togglePlugin(plugin: LibraryPlugin, enabled: boolean) {
+  async function confirmApproval() {
+    if (!approval) return
+    const { retry, conflicts } = approval
+    setApproval(null)
+    await retry(conflicts.map((item) => item.key))
+  }
+
+  function cancelApproval() {
+    if (!approval) return
+    setOutput(approval.cancelText)
+    setApproval(null)
+  }
+
+  async function revokeReplaces(name: string) {
+    if (!transport) return
+    setBusy(`revoke:${name}`)
+    setOutput('')
+    try {
+      await transport.invoke('pluginMarket.plugin.revokeReplaces', { name, confirm: true })
+      setOutput(`${name} 的替换批准已撤销，重启后它不再顶替任何插件`)
+      await reloadDashboard()
+      setRestartPrompt({
+        title: '替换已撤销',
+        message: '重启后这个插件不再顶替别人，被它顶掉的一方会回来。',
+      })
+    } catch (error) {
+      setOutput(errorText(error))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function togglePlugin(plugin: LibraryPlugin, enabled: boolean, approveReplaces?: string[]) {
     if (!transport || !plugin.configurable) return
     setBusy(`toggle:${plugin.packageName}`)
     setOutput('')
     try {
-      await transport.invoke('pluginMarket.plugin.set', {
+      const result = await transport.invoke<SetReply>('pluginMarket.plugin.set', {
         name: plugin.packageName,
         enabled,
         confirm: true,
+        ...(approveReplaces?.length ? { approveReplaces } : {}),
       })
+      // 启用 = 给它一次顶替别人的机会, 所以缺批准就不写 profile, 回来问用户。
+      if (result.status === 'needs-approval') {
+        setApproval({
+          action: 'enable',
+          title: `「${plugin.id}」要顶替现有功能`,
+          message: '启用后它会接管下面这些原本由别的插件提供的能力。取消就保持关闭。',
+          conflicts: result.conflicts ?? [],
+          cancelText: `已取消启用 ${plugin.id}，插件保持关闭`,
+          retry: (keys) => togglePlugin(plugin, enabled, keys),
+        })
+        setOutput(`${plugin.id} 需要你确认替换后才能启用`)
+        return
+      }
       setOutput(enabled ? `${plugin.id} 将在重启后启动` : `${plugin.id} 将在重启后关闭`)
       await reloadDashboard()
       setRestartPrompt({
@@ -499,6 +593,7 @@ export function MarketPanel({ transport }: { transport?: Transport }) {
           checkUpdates={checkUpdates}
           install={install}
           uninstall={uninstall}
+          revokeReplaces={revokeReplaces}
           togglePlugin={togglePlugin}
         />
       ) : null}
@@ -562,6 +657,36 @@ export function MarketPanel({ transport }: { transport?: Transport }) {
 
       {output ? <pre className="plugin-market__output">{output}</pre> : null}
 
+      {approval ? (
+        <div className="plugin-center__modal-backdrop" role="presentation">
+          <div className="plugin-center__modal plugin-center__modal--wide" role="dialog" aria-modal="true" aria-labelledby="plugin-replace-title">
+            <div className="plugin-center__modal-mark" aria-hidden="true">⇄</div>
+            <h4 id="plugin-replace-title">{approval.title}</h4>
+            <p>{approval.message}</p>
+            <ul className="plugin-center__replace-list">
+              {approval.conflicts.map((item) => (
+                <li key={item.key}>
+                  <div className="plugin-center__replace-head">
+                    <span className="plugin-center__replace-kind">{kindLabel(item.kind)}</span>
+                    <strong>{item.target}</strong>
+                    <em>{item.currentProvider ? `现在由 ${item.currentProvider} 提供` : '现在没有插件提供'}</em>
+                  </div>
+                  {item.reason
+                    ? <p>{item.reason}</p>
+                    : <p className="plugin-center__replace-missing">插件没写替换理由</p>}
+                </li>
+              ))}
+            </ul>
+            <div className="plugin-center__modal-actions">
+              <button type="button" className="plugin-market__button" onClick={cancelApproval}>取消</button>
+              <button type="button" className="plugin-center__primary" disabled={Boolean(busy)} onClick={() => void confirmApproval()}>
+                {approval.action === 'install' ? '确认替换并安装' : '确认替换并启用'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {restartPrompt ? (
         <div className="plugin-center__modal-backdrop" role="presentation">
           <div className="plugin-center__modal" role="dialog" aria-modal="true" aria-labelledby="plugin-restart-title">
@@ -601,9 +726,10 @@ function DiscoverPanel(props: {
   setRolloutKey: (value: string) => void
   search: () => Promise<void>
   checkUpdates: () => Promise<void>
-  install: (pluginId: string, version?: string) => Promise<void>
+  install: (pluginId: string, version?: string, approveReplaces?: string[]) => Promise<void>
   uninstall: (name: string) => Promise<void>
-  togglePlugin: (plugin: LibraryPlugin, enabled: boolean) => Promise<void>
+  revokeReplaces: (name: string) => Promise<void>
+  togglePlugin: (plugin: LibraryPlugin, enabled: boolean, approveReplaces?: string[]) => Promise<void>
 }) {
   const [layout, setLayout] = useState<LayoutMode>(() => {
     const saved = localStorage.getItem('meng.pluginCenter.layout')
@@ -748,6 +874,7 @@ function DiscoverPanel(props: {
               large={layout === 'cards'}
               toggle={(enabled) => void props.togglePlugin(plugin, enabled)}
               uninstall={() => void props.uninstall(plugin.packageName)}
+              revoke={() => void props.revokeReplaces(plugin.packageName)}
             />
           ))}
           {marketOnly.map((plugin) => (
@@ -778,9 +905,12 @@ function PluginCard(props: {
   large: boolean
   toggle: (enabled: boolean) => void
   uninstall: () => void
+  revoke: () => void
 }) {
   const { plugin } = props
   const status = pluginStatus(plugin)
+  const replaces = plugin.replaces ?? []
+  const approved = replaces.filter((item) => item.approved)
   return (
     <article className="plugin-center__plugin" data-source={plugin.source} data-state={status.tone} data-large={props.large ? '' : undefined}>
       <div className="plugin-center__plugin-main">
@@ -791,6 +921,20 @@ function PluginCard(props: {
             <span>{plugin.source === 'builtin' ? '系统内置' : '外部插件'}</span>
           </div>
           <span className="plugin-center__plugin-meta">{plugin.packageName}{plugin.version ? ` · ${plugin.version}` : ''}</span>
+          {replaces.length > 0 ? (
+            <div className="plugin-center__replaces">
+              {replaces.map((item) => (
+                <span
+                  key={item.key}
+                  className="plugin-center__replace-chip"
+                  data-approved={item.approved ? '' : undefined}
+                  title={item.reason ?? '插件没写替换理由'}
+                >
+                  顶替 {kindLabel(item.kind)} {item.target}{item.approved ? '' : '（未批准）'}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
         <PluginSwitch
           checked={plugin.enabled}
@@ -802,9 +946,14 @@ function PluginCard(props: {
       </div>
       <div className="plugin-center__plugin-foot">
         <span className="plugin-center__status" data-tone={status.tone}><i />{status.label}</span>
-        {plugin.source === 'external' ? (
-          <button type="button" className="plugin-center__text-button" disabled={Boolean(props.busy)} onClick={props.uninstall}>卸载</button>
-        ) : <span className="plugin-center__locked">固定启用</span>}
+        <span className="plugin-center__plugin-actions">
+          {approved.length > 0 ? (
+            <button type="button" className="plugin-center__text-button" disabled={Boolean(props.busy)} onClick={props.revoke}>撤销替换</button>
+          ) : null}
+          {plugin.source === 'external' ? (
+            <button type="button" className="plugin-center__text-button" disabled={Boolean(props.busy)} onClick={props.uninstall}>卸载</button>
+          ) : <span className="plugin-center__locked">固定启用</span>}
+        </span>
       </div>
     </article>
   )
@@ -861,7 +1010,8 @@ function PluginSwitch(props: {
   )
 }
 
-function pluginStatus(plugin: LibraryPlugin): { label: string; tone: 'active' | 'restart' | 'off' | 'failed' } {
+function pluginStatus(plugin: LibraryPlugin): { label: string; tone: 'active' | 'restart' | 'off' | 'failed' | 'shadowed' } {
+  if (plugin.runtime === 'shadowed') return { label: '已被其它插件顶替', tone: 'shadowed' }
   if (plugin.runtime === 'failed') return { label: '启动失败', tone: 'failed' }
   if (plugin.restartRequired) {
     return { label: plugin.enabled ? '未激活（需重启）' : '已关闭（需重启）', tone: 'restart' }
@@ -1069,6 +1219,14 @@ function versionsForChannel(plugin: CatalogPlugin, channel: string): CatalogVers
     if (!version.channels || version.channels.length === 0) return channel === 'stable'
     return version.channels.includes(channel)
   })
+}
+
+function kindLabel(kind: ReplaceConflict['kind']): string {
+  if (kind === 'capability') return '能力面'
+  if (kind === 'tool') return '工具'
+  if (kind === 'prompt-section') return '提示词段'
+  if (kind === 'policy') return '策略'
+  return '整个插件'
 }
 
 function errorText(error: unknown): string {

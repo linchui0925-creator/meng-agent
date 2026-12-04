@@ -3,3 +3,5 @@
 - insert:
     - id: tool-fs
       name: '@meng/plugin-tool-fs'
+      config:
+        readMaxChars: 16000

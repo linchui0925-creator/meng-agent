@@ -198,6 +198,10 @@ export interface CatalogInstallOptions {
   revocations?: RevocationList
   publisherStore?: string
   telemetryDir?: string
+  /** 用户明确确认放行的替换键。没批准 = 安装不发生 (抛 ReplacesApprovalRequiredError)。 */
+  approveReplaces?: string[]
+  /** 冲突检测用的运行中状态图。 */
+  graph?: { snapshot(): Array<{ id: string; name: string; provides?: string[]; status?: string }> }
 }
 
 export async function installFromCatalog(
@@ -250,6 +254,8 @@ export async function installFromCatalog(
       ...(signatureFile ? { signature: signatureFile } : {}),
       ...(options.trustStore ? { trustStore: options.trustStore } : {}),
       ...(options.requireSignature ? { requireSignature: true } : {}),
+      ...(options.approveReplaces ? { approveReplaces: options.approveReplaces } : {}),
+      ...(options.graph ? { graph: options.graph } : {}),
     })
     if (options.telemetryDir) {
       new LocalPluginTelemetry(options.telemetryDir).record({

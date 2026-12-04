@@ -1,6 +1,6 @@
 # subagent tool
 
-Start a bounded side task in an isolated child session.
+Start a bounded side task in an isolated child session. `main_lane` is required so the parent records what non-overlapping work it will do while the child runs.
 
 - `subagent` returns immediately with `id`, `sessionId`, and `status=running`.
 - The parent continues its critical path.

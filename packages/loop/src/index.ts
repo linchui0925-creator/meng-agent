@@ -63,6 +63,12 @@ export interface MemoryPrepareInput {
   system: string
   tools: ToolSpec[]
   messages: Message[]
+  /** 会话表层在 messages 里的起始下标；前面可能还有模型切换参考稿。 */
+  historyStart?: number
+  /** 会话表层在 messages 里的结束下标（不含）；后面可能还有本轮临时提示。 */
+  historyEnd?: number
+  /** 模型切换边界；压缩只能处理这个边界之后的表层。 */
+  afterSeq?: number
   runId?: string
   signal?: AbortSignal
 }

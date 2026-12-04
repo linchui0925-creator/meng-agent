@@ -1,14 +1,16 @@
 ---
 name: memory-retrieval
-description: 当用户提到之前、上次、继续旧任务，或需要核对历史决策、错误和文件时，检索本机会话记忆。
+description: Search local session memory when the user explicitly asks about earlier sessions, prior decisions, or chat history.
 ---
 
-# 记忆检索
+# Memory Retrieval
 
-先判断问题是否依赖过去的事实。需要时调用 `memory_search`，不要凭印象补写历史。
+Use memory only when the current request depends on facts from earlier sessions.
 
-- 优先搜当前会话；当前会话没有，再搜全部会话。
-- 先用短查询找候选，再用 `memory_read` 读原文核对。
-- 旧记忆只能作为证据，当前文件、命令输出和用户最新要求优先。
-- 不要把命中的大段原文全部复述给用户，只引用与当前任务直接相关的事实。
-- 记忆缺失时明确说没有找到，不要编造。
+- `memory_search` defaults to the current session; other sessions are not ambient context.
+- Use `scope="all"` only when the user explicitly asks to search across earlier sessions and the current session lacks the answer.
+- Start with a short query, then use `memory_read` to verify the original event.
+- After two searches, verify the best candidates instead of continuing to rephrase the query.
+- Treat memory as evidence. Current files, command output, and the latest user request take precedence.
+- Cite only facts relevant to the current task.
+- If the memory is not found, say so.

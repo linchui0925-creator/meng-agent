@@ -3,11 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --experimental-strip-types test/read-many.ts" },
+  "scripts": { "test": "node --experimental-strip-types test/read.ts" },
   "main": "./src/index.ts",
   "dependencies": {
     "@meng/core": "workspace:*",
     "@meng/fs": "workspace:*",
+    "@meng/prompt": "workspace:*",
     "@meng/session": "workspace:*",
     "@meng/tools": "workspace:*"
   }

@@ -24,7 +24,7 @@ export { StatusGraph, type ClientFace, type NodeRecord, type PluginStatus } from
  * 但**类型**可以留: `export type` 在编译期被完全擦除, 不会产生运行时 import。
  * 少了这行, server 侧 `MountedRow` 就没地方取了。
  */
-export type { MountedRow, PatchRow } from './loader.ts'
+export type { LoadOptions, MountedRow, PatchRow } from './loader.ts'
 
 export {
   CAPABILITIES,
@@ -45,6 +45,27 @@ export {
 } from './invariant.ts'
 
 export { MengError, errorFacts } from './error.ts'
+
+/**
+ * 替换契约: 插件声明"我要顶替谁", 用户确认过才允许顶替。
+ * 纯内存, 没有 node 依赖, 所以可以放心从 barrel 带出去 (tools / prompt / studio 都要用)。
+ */
+export {
+  REPLACE_KINDS,
+  attachOverrides,
+  createOverrideRegistry,
+  describeReplace,
+  keyOf,
+  overridesOf,
+  parseReplaces,
+  replaceKey,
+  validateReplaces,
+  type OverrideRegistry,
+  type ReplaceDecl,
+  type ReplaceKind,
+  type ReplaceParseResult,
+  type ShadowRecord,
+} from './replaces.ts'
 
 export {
   ADAPTER_KINDS,

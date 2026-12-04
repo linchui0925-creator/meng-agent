@@ -15,6 +15,7 @@ import { patch as basePatch } from '@meng/bundle-base'
 import { patch as kitPatch } from '@meng/bundle-kit'
 import { patch as serverPatch } from '@meng/bundle-server'
 import type { WebService } from '@meng/web'
+import { adoptDefaultWorkspace } from './default-workspace.ts'
 import { discoverProfilePlugins } from './profile.ts'
 
 export interface Kernel {
@@ -40,10 +41,14 @@ export interface BootOptions {
   profileDir?: string
   /** 测试或特殊部署可关闭 profile 插件自动装载。 */
   loadProfilePlugins?: boolean
+  /** 未绑定项目时的电脑工作区；缺省为 <dataDir>/launch-root。 */
+  launchRoot?: string
 }
 
 export async function bootKernel(options: BootOptions = {}): Promise<Kernel> {
   if (options.dataDir) process.env.MENG_DATA_DIR = options.dataDir
+  // 必须在插件配置装载前落定：sandbox.root / 会话 / 桌面平台都从这里取默认值。
+  adoptDefaultWorkspace({ dataDir: options.dataDir, launchRoot: options.launchRoot })
   // quiet 要能穿透到被装载的包: 它们各自的 console.log 会污染
   // `meng graph` 的 JSON 输出, 而 JSON 里混一行日志比没有日志更难处理
   if (options.quiet) process.env.MENG_QUIET = '1'
@@ -72,7 +77,7 @@ ${graph.table()}`)
     ?? process.env['MENG_PROFILE_DIR']
     ?? join(options.dataDir ?? process.env['MENG_DATA_DIR'] ?? '.meng', 'profile')
   const profile = options.loadProfilePlugins === false
-    ? { dir: profileDir, plugins: [], warnings: [] }
+    ? { dir: profileDir, plugins: [], warnings: [], approvals: {} }
     : discoverProfilePlugins(profileDir, options.quiet ? () => {} : (message) => console.warn(`[meng/profile] ${message}`))
   files.push(...profile.plugins.map((plugin) => plugin.patchFile))
   ctx.set('plugin-profile', {
@@ -83,7 +88,7 @@ ${graph.table()}`)
     })),
   })
 
-  mounted.push(...await kernel.mount(files))
+  mounted.push(...await kernel.mount(files, { approvals: profile.approvals }))
 
   // 后端装载成功后再映射 profile 插件的前端产物。
   // 静态路由按“最长前缀优先”匹配，因此会覆盖应用内置 /plugins 根目录中的同名 miss。

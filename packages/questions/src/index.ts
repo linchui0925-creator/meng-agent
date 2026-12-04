@@ -103,14 +103,22 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
     pending.delete(entry.question.questionId)
     clearTimeout(entry.timer)
     entry.offSignal?.()
-    session.append(entry.question.sessionId, 'question/answered', {
-      questionId: resolution.questionId,
-      outcome: resolution.outcome,
-      ...(resolution.answer !== undefined ? { answer: resolution.answer } : {}),
-      ...(resolution.note ? { note: resolution.note } : {}),
-      ...(resolution.error ? { error: resolution.error } : {}),
-      ...(entry.question.runId ? { runId: entry.question.runId } : {}),
-    })
+    try {
+      session.append(entry.question.sessionId, 'question/answered', {
+        questionId: resolution.questionId,
+        outcome: resolution.outcome,
+        ...(resolution.answer !== undefined ? { answer: resolution.answer } : {}),
+        ...(resolution.note ? { note: resolution.note } : {}),
+        ...(resolution.error ? { error: resolution.error } : {}),
+        ...(entry.question.runId ? { runId: entry.question.runId } : {}),
+      })
+    } catch (err) {
+      // Deleting a session intentionally blocks future appends. A pending
+      // question may be cancelled in the same turn, so the answer event can
+      // lose that race. Resolve the waiter instead of letting abort dispatch
+      // throw and crash the process.
+      if (!/不存在或已删除/.test(err instanceof Error ? err.message : String(err))) throw err
+    }
     entry.resolve(resolution)
   }
 

@@ -56,6 +56,7 @@
       name: '@meng/prompt'
       config:
         persona: ''
+        runtimeMaxChars: 12000
 
     # 对话循环。**这是插件, 不是内核** —— 换一种循环策略 (先规划再执行、
     # 单轮不循环) 就是换这一行, 内核一行不用动。缝在 @meng/loop, 这里只是

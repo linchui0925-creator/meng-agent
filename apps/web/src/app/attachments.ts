@@ -14,6 +14,8 @@ export interface ComposerAttachment {
   status: ComposerAttachmentStatus
   attachmentId?: string
   error?: string
+  /** 上传失败后重试需要原始 File；只存在内存里，不参与任何持久化。 */
+  sourceFile?: File
 }
 
 export interface FileMeta {

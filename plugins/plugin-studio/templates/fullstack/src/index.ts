@@ -6,6 +6,7 @@ export const inject = ['tools']
 interface Tools {
   register(def: {
     name: string
+    group?: string
     description: string
     parameters: Record<string, unknown>
     handler(args: Record<string, unknown>): { ok: boolean; text: string }
@@ -18,6 +19,7 @@ export function apply(ctx: Ctx): void {
   if (!tools) throw new Error('需要 tools 能力面')
   ctx.effect(() => tools.register({
     name: '{{toolName}}',
+    group: '{{id}}',
     description: {{descriptionJson}},
     parameters: {
       type: 'object',

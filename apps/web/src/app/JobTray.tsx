@@ -38,6 +38,17 @@ export function JobTray({
 }) {
   const running = jobs.filter((job) => job.status === 'running').length
   const failed = jobs.filter((job) => job.status === 'failed').length
+  /*
+   * 运行中的任务需要"秒表在走"。只在有运行中任务时开 interval,
+   * 全部结束后立刻清掉 —— 一个后台托盘不值得常驻一个每秒唤醒的定时器。
+   */
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  useEffect(() => {
+    if (running === 0) return
+    const timer = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [running])
+
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<string>()
   const [output, setOutput] = useState<JobOutputView>()
@@ -74,8 +85,12 @@ export function JobTray({
 
   if (jobs.length === 0) return null
 
+  // 最长的那条跑了多久: 托盘收起时也能看到"它还在动、已经多久"。
+  const longestRunning = jobs
+    .filter((job) => job.status === 'running')
+    .reduce((max, job) => Math.max(max, nowTick - job.startedAt), 0)
   const summary = running > 0
-    ? `${running} 个后台任务进行中`
+    ? `${running} 个后台任务进行中 · ${formatMs(longestRunning)}`
     : `${jobs.length} 个后台任务已结束${failed > 0 ? `，${failed} 个失败` : ''}`
 
   async function view(job: JobRow): Promise<void> {
@@ -129,7 +144,7 @@ export function JobTray({
                 </div>
                 <div className={styles.meta}>
                   <span>{STATUS_TEXT[job.status]}</span>
-                  <span>{job.status === 'running' ? '已运行' : '用时'} {duration(job)}</span>
+                  <span>{job.status === 'running' ? '已运行' : '用时'} {durationAt(job, nowTick)}</span>
                   {job.detail && <span>{job.detail}</span>}
                 </div>
                 {job.command && (
@@ -193,9 +208,12 @@ function looksRedirected(command: string | undefined): boolean {
   return command !== undefined && /(?:^|\s)>{1,2}\s*\S+/.test(command)
 }
 
-function duration(job: JobRow): string {
-  const end = job.finishedAt ?? Date.now()
-  const ms = Math.max(0, end - job.startedAt)
+function durationAt(job: JobRow, now: number): string {
+  return formatMs((job.finishedAt ?? now) - job.startedAt)
+}
+
+function formatMs(msRaw: number): string {
+  const ms = Math.max(0, msRaw)
   if (ms < 1000) return '<1 秒'
   if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))} 秒`
   const minutes = Math.floor(ms / 60_000)

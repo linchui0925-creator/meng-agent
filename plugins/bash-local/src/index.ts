@@ -10,7 +10,7 @@
  *
  * 三个数分开, 别混:
  *   timeoutMs       120000 (上限 600000)   超时
- *   maxOutputBytes   64000                 给模型看的窗口 —— 超出丢**头部**, 留尾部
+ *   maxOutputBytes   24000                 给模型看的窗口 —— 超出丢**头部**, 留尾部
  *   maxSpillBytes  1000000                 落盘能存多少 —— 超出就认了, 不再假装有全量
  * 为什么窗口留尾部: 编译错误、测试结论、最终报错都在末尾, 开头是几百行进度。
  * dsh 的 description 里那句 "truncated to its tail" 说的就是这件事。
@@ -20,11 +20,11 @@
  * 不该被迫连落盘仓库一起装。没装 spill 就如实报"截断了且全量已丢"。
  */
 
-import { spawn, type ChildProcess } from 'node:child_process'
-import { closeSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { closeSync, existsSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { sandboxRoot } from '@meng/config'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
 import {
@@ -37,6 +37,7 @@ import {
   type ExecRequest,
   type ExecResult,
   type ExecRunOptions,
+  type ExecSandboxInfo,
   type ExecService,
   type ExecSpec,
   type ExecStream,
@@ -64,6 +65,11 @@ export interface Config {
   graceMs?: number
   /** 附加环境变量, 优先级高于净化项 */
   env?: Record<string, string>
+  /**
+   * 系统沙箱策略。auto 在平台有隔离器时启用，没有时降级；require 找不到隔离器
+   * 就拒绝执行；off 仅用于测试或外层已经提供隔离的环境。
+   */
+  sandbox?: 'auto' | 'off' | 'require'
 }
 
 /**
@@ -297,6 +303,69 @@ interface Spawned {
   settled: Promise<{ code: number | null; signal: string | null; error?: Error }>
 }
 
+interface SandboxProbe {
+  seatbelt: boolean
+  bubblewrap?: string
+  detail?: string
+}
+
+function commandProbe(argv: string[], timeoutMs = 3000): { ok: boolean; detail?: string } {
+  const result = spawnSync(argv[0] ?? '', argv.slice(1), {
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    stdio: 'pipe',
+  })
+  if (result.error) return { ok: false, detail: result.error.message }
+  if (result.status === 0) return { ok: true }
+  const detail = `${result.stderr || result.stdout || ''}`.trim().split('\n').filter(Boolean).at(-1)
+  return { ok: false, detail: detail || `exit ${String(result.status)}` }
+}
+
+/** Probe the real isolation primitive once; path existence alone is not enough. */
+export function probeLocalSandbox(): SandboxProbe {
+  if (process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec')) {
+    const probe = commandProbe(['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)', '/usr/bin/true'])
+    return { seatbelt: probe.ok, ...(probe.detail ? { detail: `Seatbelt probe failed: ${probe.detail}` } : {}) }
+  }
+  if (process.platform === 'linux') {
+    const bubblewrap = ['/usr/bin/bwrap', '/bin/bwrap'].find((path) => existsSync(path))
+    if (bubblewrap) {
+      const probe = commandProbe([
+        bubblewrap, '--die-with-parent', '--unshare-all', '--share-net',
+        '--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev', '/bin/true',
+      ])
+      return {
+        seatbelt: false,
+        ...(probe.ok ? { bubblewrap } : {}),
+        ...(probe.detail ? { detail: `bubblewrap probe failed: ${probe.detail}` } : {}),
+      }
+    }
+  }
+  return { seatbelt: false, detail: `no supported OS sandbox on ${process.platform}` }
+}
+
+export function linuxSandboxArgv(
+  spec: Pick<ExecSpec, 'workspace' | 'workdir'>,
+  shell: string[],
+  temp = tmpdir(),
+): string[] {
+  const args = [
+    '--die-with-parent', '--unshare-all', '--share-net',
+    '--ro-bind', '/', '/',
+    // /tmp must be replaced before workspace is mounted. Otherwise a workspace
+    // located under /tmp is hidden by this later tmpfs mount.
+    '--tmpfs', '/tmp',
+  ]
+  if (temp !== '/tmp') args.push('--bind', temp, temp)
+  args.push(
+    '--bind', spec.workspace, spec.workspace,
+    '--proc', '/proc', '--dev', '/dev',
+    '--chdir', spec.workdir,
+    ...shell,
+  )
+  return args
+}
+
 class LocalBashExecutor implements ExecService {
   readonly maxTimeoutMs: number
 
@@ -306,6 +375,8 @@ class LocalBashExecutor implements ExecService {
   private maxSpillBytes: number
   private graceMs: number
   private env: Record<string, string>
+  private sandboxPolicy: 'auto' | 'off' | 'require'
+  private sandboxProbe: SandboxProbe
   private spill: SpillSink | undefined
   private running = new Set<Spawned>()
 
@@ -317,10 +388,14 @@ class LocalBashExecutor implements ExecService {
     const cwd = config.cwd
     this.cwdOf = typeof cwd === 'function' ? () => resolve(cwd()) : () => resolve(cwd ?? process.cwd())
     this.timeoutMs = config.timeoutMs ?? 120_000
-    this.maxOutputBytes = config.maxOutputBytes ?? 64_000
+    this.maxOutputBytes = config.maxOutputBytes ?? 24_000
     this.maxSpillBytes = config.maxSpillBytes ?? 1_000_000
     this.graceMs = config.graceMs ?? 3000
     this.env = config.env ?? {}
+    this.sandboxPolicy = config.sandbox ?? 'auto'
+    this.sandboxProbe = this.sandboxPolicy === 'off'
+      ? { seatbelt: false, detail: 'sandbox disabled by config' }
+      : probeLocalSandbox()
     this.maxTimeoutMs = config.maxTimeoutMs ?? 600_000
     if (!(this.timeoutMs > 0)) throw new Error('bash-local: timeoutMs 必须是正数')
     if (!(this.maxTimeoutMs >= this.timeoutMs)) throw new Error('bash-local: maxTimeoutMs 不能小于 timeoutMs')
@@ -335,9 +410,12 @@ class LocalBashExecutor implements ExecService {
       throw new ExecError(EXEC_CODE.INVALID, `timeoutMs 必须是正数, 收到 ${String(request.timeoutMs)}`)
     }
     // 超上限是**压到上限**, 不是报错: 模型写 99999999 是想"尽量久", 不是想失败
+    const workspace = resolve(request.workspace ?? this.cwdOf())
     return {
       command: request.command,
-      workdir: request.workdir ? resolve(this.cwdOf(), request.workdir) : this.cwdOf(),
+      workdir: request.workdir ? resolve(workspace, request.workdir) : workspace,
+      workspace,
+      sandbox: request.sandbox ?? 'workspace-write',
       timeoutMs: Math.min(timeoutMs, this.maxTimeoutMs),
       stdoutMaxBytes: request.stdoutMaxBytes ?? this.maxOutputBytes,
       env: { ...ENV_OVERRIDES, ...this.env, ...request.env },
@@ -347,15 +425,17 @@ class LocalBashExecutor implements ExecService {
   }
 
   async run(spec: ExecSpec, options?: ExecRunOptions): Promise<ExecResult> {
-    return await this.runArgv(spec, shellArgv(spec.command), options)
+    const plan = this.argvFor(spec)
+    return await this.runArgv(spec, plan.argv, plan.sandbox, options)
   }
 
   start(spec: ExecSpec): ExecProcess {
-    const spawned = this.spawnArgv(spec, shellArgv(spec.command))
+    const plan = this.argvFor(spec)
+    const spawned = this.spawnArgv(spec, plan.argv)
     // 必须记账。不记的话 dispose() 遍历不到它 —— 后台进程不随轮次结束,
     // 会话关了它还在跑, 最后靠进程退出兜底也没有人收, 留下一堆孤儿
     this.running.add(spawned)
-    return new BackgroundProc(spawned, spec, this.spill, () => this.running.delete(spawned))
+    return new BackgroundProc(spawned, spec, this.spill, () => this.running.delete(spawned), plan.sandbox)
   }
 
   /** 卸载时不留孤儿: 还在跑的进程组全部收掉 */
@@ -364,7 +444,12 @@ class LocalBashExecutor implements ExecService {
     this.running.clear()
   }
 
-  private async runArgv(spec: ExecSpec, argv: string[], options?: ExecRunOptions): Promise<ExecResult> {
+  private async runArgv(
+    spec: ExecSpec,
+    argv: string[],
+    sandbox: ExecSandboxInfo,
+    options?: ExecRunOptions,
+  ): Promise<ExecResult> {
     if (spec.signal?.aborted) {
       // 还没起就被取消: 不 spawn, 直接给一个干净的中断结果
       return {
@@ -375,6 +460,7 @@ class LocalBashExecutor implements ExecService {
         timeoutMs: spec.timeoutMs,
         stdout: { text: '', truncated: false },
         stderr: { text: '', truncated: false },
+        sandbox,
       }
     }
 
@@ -441,6 +527,7 @@ class LocalBashExecutor implements ExecService {
         timeoutMs: spec.timeoutMs,
         stdout: toStream(spawned.stdout.read(0), this.spill),
         stderr: toStream(spawned.stderr.read(0), this.spill),
+        sandbox,
       }
     } finally {
       clearTimeout(timer)
@@ -450,6 +537,39 @@ class LocalBashExecutor implements ExecService {
       this.running.delete(spawned)
       spawned.stdout.seal()
       spawned.stderr.seal()
+    }
+  }
+
+  private argvFor(spec: ExecSpec): { argv: string[]; sandbox: ExecSandboxInfo } {
+    const shell = shellArgv(spec.command)
+    if (spec.sandbox === 'danger-full-access') {
+      return { argv: shell, sandbox: { kind: 'none', enforced: false, detail: 'danger-full-access' } }
+    }
+    if (this.sandboxPolicy === 'off') {
+      return { argv: shell, sandbox: { kind: 'none', enforced: false, detail: 'sandbox disabled by config' } }
+    }
+
+    if (process.platform === 'darwin' && this.sandboxProbe.seatbelt) {
+      return {
+        argv: ['/usr/bin/sandbox-exec', '-p', macSandboxProfile(spec.workspace), ...shell],
+        sandbox: { kind: 'seatbelt', enforced: true, detail: 'macOS Seatbelt workspace-write profile' },
+      }
+    }
+
+    if (process.platform === 'linux' && this.sandboxProbe.bubblewrap) {
+      return {
+        argv: [this.sandboxProbe.bubblewrap, ...linuxSandboxArgv(spec, shell)],
+        sandbox: { kind: 'bubblewrap', enforced: true, detail: 'Linux bubblewrap workspace-write profile' },
+      }
+    }
+
+    const unavailable = this.sandboxProbe.detail ?? `no supported OS sandbox on ${process.platform}`
+    if (this.sandboxPolicy === 'require') {
+      throw new ExecError(EXEC_CODE.SANDBOX_UNAVAILABLE, unavailable)
+    }
+    return {
+      argv: shell,
+      sandbox: { kind: 'none', enforced: false, detail: `OS sandbox unavailable; outer runtime must enforce isolation: ${unavailable}` },
     }
   }
 
@@ -529,6 +649,55 @@ class LocalBashExecutor implements ExecService {
   }
 }
 
+/** macOS Seatbelt 的 workspace-write 配置：读运行时，写工作区和缓存，拒绝用户数据文件。 */
+export function macSandboxProfile(workspace: string): string {
+  const home = homedir()
+  const temp = tmpdir()
+  const readWrite = [
+    workspace,
+    '/private/tmp',
+    temp,
+    join(home, 'Library/pnpm'),
+    join(home, '.npm'),
+    join(home, '.cache'),
+    join(home, '.local/share/pnpm'),
+    join(home, '.pnpm-store'),
+    join(home, '.yarn'),
+    join(home, '.bun/install/cache'),
+  ]
+  const readOnly = [
+    join(home, '.obai/runtimes'),
+    join(home, '.nvm'),
+    join(home, '.volta'),
+    join(home, '.asdf'),
+    join(home, '.local/share/mise'),
+    join(home, '.local/share/uv'),
+    join(home, '.pyenv'),
+    join(home, '.cargo'),
+    join(home, '.rustup'),
+    join(home, '.bun'),
+    join(home, '.deno'),
+    join(home, '.gitconfig'),
+    join(home, '.config/git'),
+  ]
+  const deniedTrees = [
+    '/Users', '/home', '/root', '/etc', '/private/etc', '/Volumes',
+    '/var', '/private/var', '/tmp', '/private/tmp',
+  ]
+  const literal = (value: string): string => JSON.stringify(value)
+  const subpaths = (paths: readonly string[]): string => paths.map((path) => `(subpath ${literal(path)})`).join(' ')
+  const literals = (paths: readonly string[]): string => paths.map((path) => `(literal ${literal(path)})`).join(' ')
+  const rules = [
+    '(version 1)',
+    '(allow default)',
+    '(allow file-read-metadata (subpath "/"))',
+    `(deny file-read* file-write* ${subpaths(deniedTrees)})`,
+    `(allow file-read* file-write* ${subpaths(readWrite)})`,
+    `(allow file-read* ${subpaths(readOnly)})`,
+  ]
+  return rules.join('\n')
+}
+
 /** Windows 自带 PowerShell，不依赖用户另装 Git Bash；Unix 继续使用 bash。 */
 function shellArgv(command: string): string[] {
   if (process.platform !== 'win32') return ['bash', '-c', command]
@@ -576,13 +745,21 @@ class BackgroundProc implements ExecProcess {
   private spawned: Spawned
   private spill: SpillSink | undefined
   private onSettle: () => void
+  private sandbox: ExecSandboxInfo
   private outOffset = 0
   private errOffset = 0
 
-  constructor(spawned: Spawned, _spec: ExecSpec, spill: SpillSink | undefined, onSettle: () => void) {
+  constructor(
+    spawned: Spawned,
+    _spec: ExecSpec,
+    spill: SpillSink | undefined,
+    onSettle: () => void,
+    sandbox: ExecSandboxInfo,
+  ) {
     this.spawned = spawned
     this.spill = spill
     this.onSettle = onSettle
+    this.sandbox = sandbox
     // 后台进程没有超时 —— 它存在的理由就是"比超时更久"
     this.done = spawned.settled.then((outcome) => {
       if (this.status === 'running') {
@@ -603,6 +780,7 @@ class BackgroundProc implements ExecProcess {
         timeoutMs: 0,
         stdout,
         stderr,
+        sandbox: this.sandbox,
       }
     })
   }
@@ -698,6 +876,10 @@ export const invariant = defineInvariant('@meng/plugin-bash-local', [
       }
       const abs = exec.resolve({ command: 'true', workdir: 'sub/dir' })
       if (!isAbsolute(abs.workdir)) throw new Error('workdir 应解析成绝对路径')
+      if (!isAbsolute(abs.workspace)) throw new Error('workspace 应解析成绝对路径')
+      if (abs.sandbox !== 'workspace-write') throw new Error('命令默认应使用 workspace-write 系统沙箱模式')
+      const full = exec.resolve({ command: 'true', sandbox: 'danger-full-access' })
+      if (full.sandbox !== 'danger-full-access') throw new Error('显式 danger-full-access 未被保留')
       for (const bad of [{ command: '  ' }, { command: 'true', timeoutMs: 0 }, { command: 'true', timeoutMs: -5 }]) {
         try {
           exec.resolve(bad)

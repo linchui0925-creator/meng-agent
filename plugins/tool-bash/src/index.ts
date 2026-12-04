@@ -37,7 +37,6 @@
  * 它存在的理由就是跨轮次活着。带了信号, 用户按一次 ESC 就把它杀了。
  */
 
-import { existsSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { sandboxRoot } from '@meng/config'
 import { defineInvariant, type Ctx, type Disposer } from '@meng/core'
@@ -51,7 +50,7 @@ import {
   type ExecStream,
 } from '@meng/exec'
 import { getJobs, type JobService } from '@meng/jobs'
-import type { PromptService } from '@meng/prompt'
+import { hasAvailableTool, type PromptService } from '@meng/prompt'
 import type { SessionService } from '@meng/session'
 import type { ToolDef, ToolResult, ToolService } from '@meng/tools'
 
@@ -65,8 +64,8 @@ export interface Config {
   timeoutMs?: number
 }
 
-const ok = (text: string): ToolResult => ({ ok: true, text })
-const fail = (error: string): ToolResult => ({ ok: false, text: '', error })
+const ok = (text: string, meta: Omit<ToolResult, 'ok' | 'text'> = {}): ToolResult => ({ ok: true, text, ...meta })
+const fail = (error: string, meta: Omit<ToolResult, 'ok' | 'text' | 'error'> = {}): ToolResult => ({ ok: false, text: '', error, ...meta })
 
 /**
  * 一次执行 → 模型看到的那段话。顺序和措辞抄 dsh 的 renderResult:
@@ -185,11 +184,15 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
    * workdir 下都能跑。命令级风险由 policy-bash 的灾难命令表和审批层负责,
    * 这里只防"模型不小心把 cwd 设到工作区外"。
    */
+  const workspaceRoot = (sessionId?: string): string => {
+    const workspace = sessionId ? session?.workspaceOf(sessionId) : undefined
+    return workspace ? resolve(workspace) : sandboxRoot(ctx)
+  }
+
   function fenceWorkdir(input: unknown, outside: boolean, sessionId?: string): string {
     // **每次调用现读根**: 工作区在设置页里改了, 下一条命令就按新根跑。
     // 抓成常量的话, 改完工作区命令还在旧目录里跑, 而界面上只有"工作区已保存"
-    const workspace = sessionId ? session?.workspaceOf(sessionId) : undefined
-    const root = workspace ? resolve(workspace) : sandboxRoot(ctx)
+    const root = workspaceRoot(sessionId)
     const raw = String(input ?? '')
     if (!raw) return root
     const abs = resolve(root, raw)
@@ -201,24 +204,23 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   }
 
   const properties: Record<string, unknown> = {
-    command: { type: 'string', description: '要执行的命令' },
-    description: { type: 'string', description: '这条命令做什么 (5-10 个词, 必填)' },
-    timeoutMs: { type: 'number', description: `超时毫秒数, 默认 ${defaultTimeoutMs}, 上限 ${maxTimeoutMs}` },
-    workdir: { type: 'string', description: '相对工作区的执行目录, 缺省为工作区根' },
+    command: { type: 'string', description: 'Command to execute.' },
+    description: { type: 'string', description: 'Clear, concise description of the command in 5-10 words.' },
+    timeoutMs: { type: 'number', description: `Timeout in milliseconds. Defaults to ${defaultTimeoutMs}; maximum ${maxTimeoutMs}.` },
+    workdir: { type: 'string', description: 'Working directory, resolved against the session workspace. Defaults to the workspace root.' },
     sandbox_permissions: {
       type: 'string',
       enum: ['workspace-write', 'danger-full-access'],
-      description: '权限申报。默认 workspace-write; 申报 danger-full-access 必须搭配 justification',
+      description: 'Requested file-access mode. Defaults to workspace-write; danger-full-access requires justification.',
     },
-    justification: { type: 'string', description: '越权理由, 与 sandbox_permissions 成对出现' },
+    justification: { type: 'string', description: 'One-sentence reason for the requested wider access.' },
   }
   // 参数只在真能用的时候才露出来 —— 见文件头
   if (jobs) {
     properties.run_in_background = {
       type: 'boolean',
       description:
-        '放到后台跑, 立刻返回一个 job_id (如 bash-1)。用于构建 / 测试 / 安装这类要几分钟的命令。' +
-        '它不随这一轮结束而停止, timeoutMs 对后台无效 —— 用 job_output / job_kill 管它',
+        'Run in the background and return a job id immediately. The job persists across turns; use job_output to read it and job_kill to stop it.',
     }
   }
 
@@ -226,12 +228,12 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const def: ToolDef = {
     name: 'bash',
     description:
-      `在工作区内执行 ${shellLabel} 命令, 默认 ${defaultTimeoutMs / 1000}s 超时。` +
-      (process.platform === 'win32' ? '请使用 PowerShell 语法，不要依赖 bash 专有写法。' : '') +
-      'description 必填 (5-10 个词, 说清楚这条命令做什么); 需要越过工作区写权限时, ' +
-      'sandbox_permissions 与 justification 必须成对申报。非零退出是正常结果 (会标 [exit code: N]), ' +
-      '不是失败 —— 只有命令起不来或被中止才算失败' +
-      (jobs ? '。需要几分钟的命令用 run_in_background, 别占着这一轮等' : ''),
+      `Execute a ${shellLabel} command and return stdout/stderr. Each call starts a fresh shell; use workdir instead of cd.` +
+      (process.platform === 'win32' ? ' Use PowerShell syntax.' : '') +
+      'A non-zero exit is returned as a command result with [exit code: N].' +
+      ' Scope: use read for file contents, glob to find files by name, and grep to search file content;' +
+      ' use bash for commands, tests, builds, and Git.' +
+      (jobs ? ' Use run_in_background for long-running commands.' : ''),
     parameters: {
       type: 'object',
       properties,
@@ -281,6 +283,12 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
         spec = exec.resolve({
           command,
           workdir,
+          workspace: workspaceRoot(call?.sessionId),
+          sandbox: call?.grants?.outside === true
+            ? 'danger-full-access'
+            : perm === 'danger-full-access'
+              ? 'danger-full-access'
+              : 'workspace-write',
           // 后台任务不设超时 —— 它存在的理由就是比超时更久。给个上限只是为了让
           // resolve 的校验过去, BackgroundProc 拿到之后根本不看它
           timeoutMs: background ? maxTimeoutMs : timeoutMs,
@@ -307,14 +315,29 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
         // 只有"命令没跑起来 / 被人叫停"才判失败。非零退出与超时都进 render。
         // 中止也要把已产生的输出带出去: 半截构建日志是模型重试的唯一依据
         if (result.aborted) {
-          return { ok: false, text: render(result), error: '命令已被中止' }
+          return {
+            ok: false, text: render(result), error: '命令已被中止',
+            status: 'failed', target: workdir, evidenceKey: `process:${workdir}:${command}:aborted`,
+            terminalForTarget: true,
+            nextOptions: ['Resume or choose a shorter command when the user is ready.'],
+            presentation: { sandbox: result.sandbox },
+          }
         }
-        return ok(render(result))
+        return ok(render(result), {
+          status: 'ok', target: workdir, evidenceKey: `process:${workdir}:${command}`,
+          presentation: { sandbox: result.sandbox },
+        })
       } catch (err) {
         if (err instanceof ExecError && err.code === EXEC_CODE.SPAWN_FAILED) {
-          return fail(`${shellLabel} 起不来: ${err.message}`)
+          return fail(`${shellLabel} 起不来: ${err.message}`, {
+            status: 'failed', target: workdir, evidenceKey: `process:${workdir}:spawn-failed`,
+            nextOptions: ['Check that the shell executable, runtime, and OS sandbox are available.'],
+          })
         }
-        return fail(`${shellLabel} 执行失败: ${errText(err)}`)
+        return fail(`${shellLabel} 执行失败: ${errText(err)}`, {
+          status: 'failed', target: workdir, evidenceKey: `process:${workdir}:exec-failed`,
+          nextOptions: ['Use the error text to correct the command or environment.'],
+        })
       }
     },
   }
@@ -323,7 +346,9 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const offPrompt = ctx.effect(() => prompt.section({
     id: 'tool:bash',
     order: 105,
-    render: () => `${shellLabel} 只用于运行命令、测试、构建和 Git；不要用它做文件探索。`,
+    render: (_ctx, input) => hasAvailableTool(input, ['bash'])
+      ? 'bash: run commands, tests, builds, and Git. Use grep/glob to locate code and read/edit for file inspection or changes; non-zero exits are reported as [exit code: N].'
+      : '',
   }))
   return () => {
     off()
@@ -380,7 +405,7 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
       const bash = tools?.list().find((t) => t.name === 'bash')
       if (!bash) throw new Error('bash 工具未注册')
       const src = String(bash.description ?? '')
-      if (!src.includes('非零退出')) throw new Error('description 没说清非零退出的语义')
+      if (!/non-zero exit/i.test(src)) throw new Error('description does not explain non-zero exit behavior')
       const exec = getExec(ctx)
       if (!exec) throw new Error('能力面 exec 未装载')
       if (!(exec.maxTimeoutMs > 0)) throw new Error('executor 没给出超时上限')
@@ -512,13 +537,12 @@ export const invariant = defineInvariant('@meng/plugin-tool-bash', [
     // 那条断言归 policy-approval 的不变量: 它测"决定", 不真的执行
     id: 'workdir-is-fenced',
     async run(ctx) {
-      // 开发仓库里有 packages/，打包后的桌面应用没有；自检只验证相对 workdir
-      // 不越界，不假设某个固定目录一定存在。
-      const workdir = ['packages', 'plugins', 'apps'].find((dir) => existsSync(resolve(process.cwd(), dir))) ?? '.'
+      // 自检只验证一个相对 workdir 仍落在当前工作区内。
+      // 不能从 process.cwd() 找目录：默认工作区可能不是源码仓库。
       const inside = await callBash(ctx, {
         command: process.platform === 'win32' ? 'exit 0' : 'true',
         description: 'verify relative workdir',
-        workdir,
+        workdir: '.',
       })
       if (!inside.ok) throw new Error(`工作区内的相对 workdir 被拒: ${inside.error ?? ''}`)
     },

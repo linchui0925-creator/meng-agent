@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@meng/core": "workspace:*",
+    "@meng/prompt": "workspace:*",
     "@meng/subagent": "workspace:*",
     "@meng/tools": "workspace:*"
   }

@@ -30,7 +30,7 @@
     "client": {
       "platforms": ["web", "desktop", "mobile"],
       "immediately": false,
-      "slots": ["sidebar.utility", "plugin.view"]
+      "slots": ["sidebar.panellist", "main"]
     }
   }
 }

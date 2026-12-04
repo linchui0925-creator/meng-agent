@@ -20,6 +20,7 @@
   "dependencies": {
     "@meng/core": "workspace:*",
     "@meng/loop": "workspace:*",
+    "@meng/prompt": "workspace:*",
     "@meng/session": "workspace:*",
     "@meng/tools": "workspace:*",
     "@meng/web": "workspace:*"

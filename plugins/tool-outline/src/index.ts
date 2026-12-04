@@ -291,16 +291,14 @@ export function apply(ctx: Ctx, config: Config = {}): Disposer {
   const def: ToolDef = {
     name: 'outline',
     description:
-      '给一份长材料建位置地图: 块号 + 行区间 + 每块一句话 + 一句原文开头。\n' +
-      '**它不返回内容** —— 只告诉你东西在哪、每一块大概是什么。\n' +
-      '什么时候用: 面对读不完的长文件或长网页, 而且你**不知道该 grep 什么词**、' +
-      '或者想知道它整体分几部分。\n' +
-      '什么时候别用: 你已经知道要找哪个关键词 —— 直接 grep 更快更省。\n' +
-      '拿到地图之后: read 同一个 path 带 offset/limit 读具体某块, 或 grep 关键词精读。',
+      'Build a location map for a long document: block number, line range, one-line summary, and a short opening excerpt.\n' +
+      'The tool returns locations and summaries, not the document body.\n' +
+      'Use it when the document is too large to read directly and the relevant search terms are not yet known.\n' +
+      'After the outline, use read with offset/limit on a selected range or grep for specific terms.',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '文件路径。可以是 web_fetch 落盘的那个, 也可以是工作区里任何文本文件' },
+        path: { type: 'string', description: 'Path to a text file, including a file saved by web_fetch.' },
       },
       required: ['path'],
     },

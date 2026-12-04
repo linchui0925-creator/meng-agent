@@ -129,6 +129,10 @@
   white-space: nowrap;
 }
 
+.facts .cacheFact {
+  grid-column: 1 / -1;
+}
+
 .note {
   margin-top: var(--meng-specific-space-3);
   padding: var(--meng-specific-space-2);

@@ -589,3 +589,60 @@
     transform: none;
   }
 }
+
+/* —— 替换确认（插件顶替原有功能） —— */
+.plugin-center__modal--wide { width: min(520px, 100%); }
+.plugin-center__replace-list {
+  display: grid;
+  gap: var(--meng-specific-space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 46vh;
+  overflow: auto;
+}
+.plugin-center__replace-list li {
+  display: grid;
+  gap: 4px;
+  padding: var(--meng-specific-space-2) var(--meng-specific-space-3);
+  border: 1px solid var(--meng-alias-border-l1);
+  border-radius: var(--meng-specific-radius-sm);
+  background: var(--meng-alias-bg-inset);
+}
+.plugin-center__replace-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--meng-specific-space-2);
+  min-width: 0;
+}
+.plugin-center__replace-head strong { color: var(--meng-alias-fg-primary); overflow-wrap: anywhere; }
+.plugin-center__replace-head em { color: var(--meng-alias-fg-muted); font-style: normal; font-size: var(--meng-specific-text-xs); }
+.plugin-center__replace-kind {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--meng-alias-warning-subtle);
+  color: var(--meng-alias-warning);
+  font-size: var(--meng-specific-text-xs);
+}
+.plugin-center__replace-list p { color: var(--meng-alias-fg-secondary); font-size: var(--meng-specific-text-xs); line-height: 1.5; }
+.plugin-center__replace-missing { color: var(--meng-alias-fg-muted) !important; }
+
+.plugin-center__replaces { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.plugin-center__replace-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--meng-alias-border-l1);
+  color: var(--meng-alias-fg-muted);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+.plugin-center__replace-chip[data-approved] {
+  border-color: color-mix(in srgb, var(--meng-alias-warning) 40%, transparent);
+  background: var(--meng-alias-warning-subtle);
+  color: var(--meng-alias-warning);
+}
+.plugin-center__plugin-actions { display: inline-flex; align-items: center; gap: var(--meng-specific-space-2); }
+.plugin-center__status[data-tone="shadowed"] { color: var(--meng-alias-fg-muted); }
+.plugin-center__plugin[data-state="shadowed"]::before { background: var(--meng-alias-fg-muted); }

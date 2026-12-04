@@ -119,11 +119,67 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
     }
   }
 
+  const details = (
+    <ToolDetails
+      tool={tool}
+      expanded={expanded}
+      toggled={toggled}
+      full={full}
+      loadingFull={loadingFull}
+      canLoadFull={canLoadFull}
+      liveOutput={liveOutput}
+      output={output}
+      onToggleFull={toggleFull}
+    />
+  )
+
+  if (compact) {
+    return (
+      <div
+        className={styles.compactTool}
+        data-status={tool.status}
+        data-warn={tool.status === 'done' && summary.warn ? '' : undefined}
+      >
+        <button
+          type="button"
+          className={styles.compactToolHead}
+          aria-expanded={foldable ? expanded : undefined}
+          disabled={!foldable}
+          onClick={() => foldable && setToggled(!expanded)}
+          title={toolTitle(tool)}
+        >
+          <span className={styles.compactToolAffordance} aria-hidden="true">
+            <span className={styles.compactToolIcon}>{tool.tool.charAt(0).toUpperCase()}</span>
+            <span className={styles.compactToolChevron}>›</span>
+          </span>
+          <span className={styles.compactToolName}>{toolTitle(tool)}</span>
+
+          {runningCommand && <span className={styles.compactToolSummary}>{runningCommand}</span>}
+
+          {tool.status === 'running' && (
+            <>
+              <Spinner label="工具执行中" />
+              {elapsedLabel(tool.startedAt, now) !== '' && (
+                <span className={styles.toolElapsed}>{elapsedLabel(tool.startedAt, now)}</span>
+              )}
+            </>
+          )}
+          {tool.status === 'blocked' && <Badge tone="danger">已拦截</Badge>}
+          {tool.status === 'done' && summary.text !== '' && (
+            <span className={summary.warn ? styles.toolSummaryWarn : styles.compactToolSummary}>
+              {summary.text}
+            </span>
+          )}
+        </button>
+        {expanded && <div className={styles.compactToolDetails}>{details}</div>}
+      </div>
+    )
+  }
+
   return (
     <div
       className={styles.tool}
       data-status={tool.status}
-      data-compact={compact ? '' : undefined}
       /*
         时间线节点用**首字母**当身份 (read→R, bash→B), 不给每个工具配图标:
         插件是外置的, 界面替所有可能出现的工具画图标不现实, 首字母零成本且够认。
@@ -143,10 +199,6 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
           {tool.status === 'running' && (
             <>
               <Spinner label="工具执行中" />
-              {/*
-                跑着的工具最该显示的就是"跑了多久" —— 用户凭这个决定要不要中止。
-                比"努力加载中"有用, 而且不用维护文案: 秒数是真的。
-              */}
               {elapsedLabel(tool.startedAt, now) !== '' && (
                 <span className={styles.toolElapsed}>{elapsedLabel(tool.startedAt, now)}</span>
               )}
@@ -154,10 +206,6 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
           )}
           {tool.status === 'blocked' && <Badge tone="danger">已拦截</Badge>}
 
-          {/*
-            摘要**不是**"成功/失败"的结论, 是这次调用的一句话结果。
-            warn 只染色不换字 —— 让人自己去判断, 而不是替他下结论。
-          */}
           {tool.status === 'done' && summary.text !== '' && (
             <span className={summary.warn ? styles.toolSummaryWarn : styles.toolSummary}>
               {summary.text}
@@ -175,83 +223,90 @@ export function ToolCard({ tool, compact = false, autoFold = true, readRecord }:
             </button>
           )}
         </div>
-
-        {/*
-          args 是技术细节: 折叠态里标题已经把"干了什么"说完了, JSON 只在
-          看得见细节的场合出现 —— running(它在跑什么) / blocked(它想干什么) /
-          用户亲手点开的展开态。注意判的是 `toggled === true` 而不是 `expanded`:
-          偏好设成"默认展开"时 expanded 对多行输出也是常 true, 若按它判,
-          args 会跟着常驻 —— 标题已经说了 notes/x.md, 再摆一遍 JSON 是纯噪音
-        */}
-        {tool.status === 'running' && tool.tool === 'bash' ? (
-          <div className={styles.toolLive}>
-            <div className={styles.toolLiveHead}>
-              <span>实时输出</span>
-              <span>最后 8 行</span>
-            </div>
-            <pre className={styles.toolLiveBody}>{liveOutput || '等待输出…'}</pre>
-          </div>
-        ) : (tool.status !== 'done' || toggled === true) && tool.args !== undefined && (
-          <pre className={styles.toolArgs}>{JSON.stringify(tool.args, null, 2)}</pre>
-        )}
-
-        {/*
-          输出按语义切段渲染, 不是一整块灰底: stderr 段染警示色、[exit code] 这类
-          标记行弱化成"工具在跟人说话"的注解。段数恒定, 所以 2000 行的 read 也不会
-          变成 2000 个节点 —— 逐行渲染才能做的行号 gutter 是拿性能换好看, 不换。
-        */}
-        {/*
-          全文已经在下面摊开时，**这段就不画了** —— 它是同一条输出的前 2000 字，
-          两段叠着只会让人以为"下面那段是补充说明"。收起全文之后它自然回来。
-        */}
-        {output !== '' && expanded && !(full !== undefined && 'text' in full) && (
-          <div className={styles.toolOutput}>
-            {segmentOutput(output).map((seg, i) => (
-              <pre key={i} className={styles.toolSeg} data-kind={seg.kind}>
-                {seg.text}
-              </pre>
-            ))}
-          </div>
-        )}
-
-        {/*
-          完整输出入口。**只在被截断时出现** —— 没截断的话展开里那份就是全文,
-          多一个按钮只会让人以为还有更多。
-        */}
-        {canLoadFull && (
-          <div className={styles.toolMore}>
-            {full !== undefined && 'error' in full ? (
-              <span className={styles.toolMoreNote}>{full.error}</span>
-            ) : (
-              <button
-                type="button"
-                className={styles.toolMoreBtn}
-                data-tool-full={tool.recordId}
-                aria-expanded={full !== undefined}
-                disabled={loadingFull}
-                onClick={() => void toggleFull()}
-              >
-                {loadingFull
-                  ? '读取中…'
-                  : full !== undefined
-                    ? '收起完整输出'
-                    : `查看完整输出${tool.bytes === undefined ? '' : ` · ${formatBytes(tool.bytes)}`}`}
-              </button>
-            )}
-          </div>
-        )}
-
-        {full !== undefined && 'text' in full && (
-          <div className={styles.toolOutput} data-full="" data-tool-record={tool.recordId}>
-            <pre className={styles.toolSeg}>{full.text}</pre>
-          </div>
-        )}
-
-        {tool.reason !== undefined && tool.reason !== '' && (
-          <div className={styles.toolReason}>{tool.reason}</div>
-        )}
+        {details}
       </div>
     </div>
+  )
+}
+
+function ToolDetails({
+  tool,
+  expanded,
+  toggled,
+  full,
+  loadingFull,
+  canLoadFull,
+  liveOutput,
+  output,
+  onToggleFull,
+}: {
+  tool: ToolCall
+  expanded: boolean
+  toggled: boolean | null
+  full: { text: string } | { error: string } | undefined
+  loadingFull: boolean
+  canLoadFull: boolean
+  liveOutput: string
+  output: string
+  onToggleFull: () => Promise<void>
+}) {
+  return (
+    <>
+      {tool.status === 'running' && tool.tool === 'bash' ? (
+        <div className={styles.toolLive}>
+          <div className={styles.toolLiveHead}>
+            <span>实时输出</span>
+            <span>最后 8 行</span>
+          </div>
+          <pre className={styles.toolLiveBody}>{liveOutput || '等待输出…'}</pre>
+        </div>
+      ) : (tool.status !== 'done' || toggled === true) && tool.args !== undefined && (
+        <pre className={styles.toolArgs}>{JSON.stringify(tool.args, null, 2)}</pre>
+      )}
+
+      {output !== '' && expanded && !(full !== undefined && 'text' in full) && (
+        <div className={styles.toolOutput}>
+          {segmentOutput(output).map((seg, i) => (
+            <pre key={i} className={styles.toolSeg} data-kind={seg.kind}>
+              {seg.text}
+            </pre>
+          ))}
+        </div>
+      )}
+
+      {canLoadFull && (
+        <div className={styles.toolMore}>
+          {full !== undefined && 'error' in full ? (
+            <span className={styles.toolMoreNote}>{full.error}</span>
+          ) : (
+            <button
+              type="button"
+              className={styles.toolMoreBtn}
+              data-tool-full={tool.recordId}
+              aria-expanded={full !== undefined}
+              disabled={loadingFull}
+              onClick={() => void onToggleFull()}
+            >
+              {loadingFull
+                ? '读取中…'
+                : full !== undefined
+                  ? '收起完整输出'
+                  : `查看完整输出${tool.bytes === undefined ? '' : ` · ${formatBytes(tool.bytes)}`}`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {full !== undefined && 'text' in full && (
+        <div className={styles.toolOutput} data-full="" data-tool-record={tool.recordId}>
+          <pre className={styles.toolSeg}>{full.text}</pre>
+        </div>
+      )}
+
+      {tool.reason !== undefined && tool.reason !== '' && (
+        <div className={styles.toolReason}>{tool.reason}</div>
+      )}
+    </>
   )
 }
 

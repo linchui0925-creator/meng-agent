@@ -19,6 +19,7 @@ import { bindSnapshotSelector, createSlotRenderer, SlotScopeProvider } from '@me
 
 import { appendReference, attachmentProblem, fileToBase64, type ComposerAttachment, type FileListing } from './attachments.ts'
 import { BuiltinLayout } from './BuiltinLayout.tsx'
+import { UndoToast } from './UndoToast.tsx'
 import { TaskCenter } from './TaskCenter.tsx'
 import styles from './App.module.css'
 import { countTools, estimateTokenCount, mergeQuestions, modelReferenceText, parseQuestion, project, projectJobs, questionIdOf, type PendingQuestion } from './conversation.ts'
@@ -31,6 +32,7 @@ import {
   type QuestionPromptApi,
   type ComposerControls,
   type ContextCompactResult,
+  type ContextTokenUsage,
   type GraphNode,
   type LayoutApi,
   type PluginGraphState,
@@ -39,10 +41,13 @@ import { MODE_FALLBACK, MODE_IDS, enumOf, permissionOptionsOf } from './permissi
 import type { SectionEntry, SettingsViewApi } from './settings/api.ts'
 import { modelGroupsOf, type CatalogProvider } from './settings/model.ts'
 import {
+  clearActiveSessionId,
   listSessions,
+  readActiveSessionId,
   readArchivedSessions,
   sessionTitleFromInput,
   sortSessionsByActivity,
+  writeActiveSessionId,
   writeArchivedSessions,
   type SessionSummary,
 } from './sessions.ts'
@@ -63,6 +68,27 @@ type ComposerDraft = {
   text: string
   attachments: QueuedAttachment[]
 }
+
+type SavedComposerDraft = {
+  text: string
+  attachments: ComposerAttachment[]
+}
+
+type UiToast = {
+  id: number
+  text: string
+  actionLabel?: string
+  action?: () => void
+}
+
+type SessionAttention = {
+  sessionId: string
+  kind: 'question' | 'error' | 'paused'
+  detail: string
+  at: number
+}
+
+const NEW_DRAFT_KEY = '__new__'
 
 const REASONING_EFFORTS: readonly ReasoningEffort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
@@ -118,6 +144,8 @@ export function App({ transport, slots, fixture, auto, notify }: AppProps) {
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const sessionsRef = useRef<SessionSummary[]>([])
   const notifyRef = useRef(notify)
+  /** 刷新只尝试恢复一次；用户随后点“新会话”不能被旧 id 再拽回去。 */
+  const restoreSessionAttempted = useRef(false)
   /** 归档是前端视图偏好；刷新后由 localStorage 恢复，后端会话保持原样。 */
   const [archivedSessionIds, setArchivedSessionIds] = useState<string[]>(() => readArchivedSessions())
 
@@ -125,15 +153,15 @@ export function App({ transport, slots, fixture, auto, notify }: AppProps) {
   // ── 输入框那条环境栏的四个来源 ────────────────────────────────────────────
   /**
    * 工作区列表。**拉不到就当没有**（老内核没有 `workspace.list` 这个 op）
-   * —— 那时侧栏只画「任务」那一段，输入框那个选择器只说
-   * "不指定目录"。整块不报错: 这是锦上添花的信息，不该拖垮主界面。
+   * —— 那时侧栏只画「任务」那一段，输入框仍然显示真实的「本机电脑」。
+   * 整块不报错: 这是锦上添花的信息，不该拖垮主界面。
    */
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [workspacePickError, setWorkspacePickError] = useState<string>()
   const workspacePickBusy = useRef(false)
-  /** 下一条消息落进哪个工作区。只有工作区会话草稿才会设置。 */
+  /** 下一条消息落进哪个工作区；还没建会话时 undefined 代表本机电脑。 */
   const [workspaceId, setWorkspaceId] = useState<string>()
-  /** 当前是不是“从工作区新建”的会话草稿；普通新会话始终 false。 */
+  /** 当前是不是已经进入某个显式工作区；默认电脑草稿为 false。 */
   const [workspaceDraft, setWorkspaceDraft] = useState(false)
   /** `llm.catalog` 的供应商行；模型选择器按这里分层，不用扁平的 `llm.models` 猜归属。 */
   const [catalogProviders, setCatalogProviders] = useState<CatalogProvider[]>([])
@@ -180,9 +208,18 @@ export function App({ transport, slots, fixture, auto, notify }: AppProps) {
    */
   const sessionIdRef = useRef<string | undefined>(undefined)
   const [input, setInput] = useState('')
+  const inputRef = useRef('')
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
   const attachmentsRef = useRef<ComposerAttachment[]>([])
   const attachmentEpoch = useRef(0)
+  /** 每个会话自己的未发送草稿；切换会话只换视图，不清用户已经写下的内容。 */
+  const draftsRef = useRef<Record<string, SavedComposerDraft>>({})
+  /** 每个会话的上次滚动位置；atBottom 决定回来时继续跟随还是停住。 */
+  const scrollPositionsRef = useRef<Record<string, { top: number; atBottom: boolean }>>({})
+  const [attentionBySession, setAttentionBySession] = useState<Record<string, SessionAttention>>({})
+  const [toast, setToast] = useState<UiToast>()
+  const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const pendingDeleteTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
   const sessionCreateRef = useRef<Promise<string> | null>(null)
   /** agent 正在跑的 run，按 sessionId 分开；HTTP 返回不代表一轮结束。 */
   const [activeRuns, setActiveRuns] = useState<Record<string, string>>({})
@@ -294,6 +331,35 @@ export function App({ transport, slots, fixture, auto, notify }: AppProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
 
+  useEffect(() => {
+    inputRef.current = input
+  }, [input])
+
+  /** 记住用户手动滚到哪里。滚动本身不改消息，只更新这一份局部位置表。 */
+  useEffect(() => {
+    const element = scrollRef.current
+    if (element === null) return
+    const onScroll = (): void => {
+      const key = sessionIdRef.current ?? NEW_DRAFT_KEY
+      const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 48
+      scrollPositionsRef.current[key] = { top: element.scrollTop, atBottom }
+      stickToBottom.current = atBottom
+    }
+    element.addEventListener('scroll', onScroll, { passive: true })
+    return () => element.removeEventListener('scroll', onScroll)
+  }, [])
+
+  useEffect(() => () => {
+    clearTimeout(toastTimer.current)
+    for (const timer of Object.values(pendingDeleteTimers.current)) clearTimeout(timer)
+  }, [])
+
+  function showToast(text: string, actionLabel?: string, action?: () => void): void {
+    clearTimeout(toastTimer.current)
+    setToast({ id: Date.now(), text, ...(actionLabel === undefined ? {} : { actionLabel }), ...(action === undefined ? {} : { action }) })
+    toastTimer.current = setTimeout(() => setToast(undefined), 6500)
+  }
+
   function replaceQueue(next: QueueBySession): void {
     queueBySessionRef.current = next
     setQueueBySession(next)
@@ -363,6 +429,14 @@ export function App({ transport, slots, fixture, auto, notify }: AppProps) {
       if (sid && (event.type === 'turn/started' || event.type === 'turn/ended')) {
         touchSessionActivity(sid, event.seq, event.at)
       }
+      if (sid && event.type === 'turn/started') {
+        setAttentionBySession((current) => {
+          if (current[sid] === undefined) return current
+          const next = { ...current }
+          delete next[sid]
+          return next
+        })
+      }
       if (sid && event.type === 'turn/started' && event.runId) markRunStarted(sid, event.runId)
       if (sid && event.type === 'turn/ended') {
         const endedRunWasActive = event.runId !== undefined && activeRunsRef.current[sid] === event.runId
@@ -370,6 +444,20 @@ export function App({ transport, slots, fixture, auto, notify }: AppProps) {
         if (endedRunWasActive) {
           const payload = event.payload as { reason?: unknown; error?: unknown } | undefined
           const reason = typeof payload?.reason === 'string' ? payload.reason : 'stop'
+          if (reason === 'error' || reason === 'max-turns') {
+            const sessionTitle = sessionsRef.current.find((item) => item.sessionId === sid)?.title ?? '当前会话'
+            setAttentionBySession((current) => ({
+              ...current,
+              [sid]: {
+                sessionId: sid,
+                kind: reason === 'error' ? 'error' : 'paused',
+                detail: reason === 'error' && typeof payload?.error === 'string'
+                  ? `${sessionTitle}：${payload.error.slice(0, 120)}`
+                  : `${sessionTitle} 已暂停，等待你处理`,
+                at: event.at,
+              },
+            }))
+          }
           if (reason !== 'aborted') {
             const background = sid !== sessionIdRef.current || document.visibilityState !== 'visible' || !document.hasFocus()
             if (background) {
@@ -384,7 +472,33 @@ ${payload.error.slice(0, 160)}`
           }
         }
       }
-      if (sid && sid !== sessionIdRef.current) return
+      if (sid && sid !== sessionIdRef.current) {
+        // 别的会话里的待回答也要能被侧栏和状态岛看见；内容仍不灌进当前会话。
+        if (event.type === 'question/asked') {
+          const question = parseQuestion(event.payload, event.at)
+          if (question) {
+            const sessionTitle = sessionsRef.current.find((item) => item.sessionId === sid)?.title ?? sid
+            setAttentionBySession((current) => ({
+              ...current,
+              [sid]: {
+                sessionId: sid,
+                kind: 'question',
+                detail: `${sessionTitle}：${question.title.slice(0, 120)}`,
+                at: event.at,
+              },
+            }))
+          }
+        }
+        if (event.type === 'question/answered') {
+          setAttentionBySession((current) => {
+            if (current[sid] === undefined) return current
+            const next = { ...current }
+            delete next[sid]
+            return next
+          })
+        }
+        return
+      }
       // chunk 走合帧器（对齐 dsh 的 animation-frame publication）；完成、工具和错误事件
       // 会先把前面的 chunk 一并冲出，再立即提交，不会拖慢状态切换。
       streamBatcher.push(event)
@@ -402,6 +516,15 @@ ${payload.error.slice(0, 160)}`
           setPendingQuestions((current) => mergeQuestions(current, [question]))
           setQuestionError(undefined)
           setQuestionNotice(undefined)
+          setAttentionBySession((current) => ({
+            ...current,
+            [sid ?? NEW_DRAFT_KEY]: {
+              sessionId: sid ?? NEW_DRAFT_KEY,
+              kind: 'question',
+              detail: question.title.slice(0, 120),
+              at: event.at,
+            },
+          }))
         }
         return
       }
@@ -410,6 +533,12 @@ ${payload.error.slice(0, 160)}`
         if (questionId) {
           setPendingQuestions((current) => current.filter((question) => question.questionId !== questionId))
           setQuestionError(undefined)
+          setAttentionBySession((current) => {
+            if (sid === undefined || current[sid] === undefined) return current
+            const next = { ...current }
+            delete next[sid]
+            return next
+          })
         }
         return
       }
@@ -513,14 +642,18 @@ ${payload.error.slice(0, 160)}`
     }
   }, [fixture, transport])
 
-  // 自动贴底, 但用户往上翻的时候不许把他拽回来。
-  // 设置页盖住时**必须停手**: display:none 下 scrollHeight 是 0, 这时候写 scrollTop
-  // 会把用户翻到的位置清零 —— 返回时落点就丢了, 那正是 B 方案要保的东西。
+  // 真实内核刷新后恢复上次会话；fixture 是脚本化演示，不能把假会话写进真实恢复位。
   useEffect(() => {
-    const el = scrollRef.current
-    if (!el || settingsOpen || !stickToBottom.current) return
-    el.scrollTop = el.scrollHeight
-  }, [messages, settingsOpen])
+    if (fixture !== null || restoreSessionAttempted.current) return
+    restoreSessionAttempted.current = true
+    const saved = readActiveSessionId()
+    if (saved === undefined) return
+    void selectSession(saved, { restoring: true })
+  }, [fixture, transport])
+
+  // 自动贴底已收口到 BuiltinLayout 的 ResizeObserver + rAF 跟随器。
+  // 这里不再监听每个 messages 引用: 流式 chunk 很容易一帧内变多次,
+  // 直接写 scrollTop 会和浏览器 scroll anchoring 互相补偿，形成上下抖。
 
   /**
    * 插件状态图。
@@ -696,9 +829,33 @@ ${payload.error.slice(0, 160)}`
       }
     : undefined
 
-  function replaceAttachments(next: ComposerAttachment[]): void {
+  function currentDraftKey(): string {
+    return sessionIdRef.current ?? NEW_DRAFT_KEY
+  }
+
+  function rememberCurrentDraft(patch: Partial<SavedComposerDraft> = {}): void {
+    const key = currentDraftKey()
+    const previous = draftsRef.current[key]
+    draftsRef.current[key] = {
+      text: patch.text ?? inputRef.current,
+      attachments: patch.attachments ?? attachmentsRef.current,
+    }
+    if (previous === undefined && draftsRef.current[key].text === '' && draftsRef.current[key].attachments.length === 0) {
+      delete draftsRef.current[key]
+    }
+  }
+
+  function replaceInput(next: string | ((current: string) => string)): void {
+    const value = typeof next === 'function' ? next(inputRef.current) : next
+    inputRef.current = value
+    setInput(value)
+    rememberCurrentDraft({ text: value })
+  }
+
+  function replaceAttachments(next: ComposerAttachment[], remember = true): void {
     attachmentsRef.current = next
     setAttachments(next)
+    if (remember) rememberCurrentDraft({ attachments: next })
   }
 
   function clearAttachments(): void {
@@ -707,6 +864,14 @@ ${payload.error.slice(0, 160)}`
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
     }
     replaceAttachments([])
+  }
+
+  /** 切换会话时恢复那一刻的草稿。图片 URL 不 revoke，因为旧会话以后还会回来。 */
+  function restoreDraft(session: string | undefined): void {
+    const saved = draftsRef.current[session ?? NEW_DRAFT_KEY]
+    inputRef.current = saved?.text ?? ''
+    setInput(saved?.text ?? '')
+    replaceAttachments(saved?.attachments ?? [], false)
   }
 
   useEffect(() => {
@@ -725,13 +890,28 @@ ${payload.error.slice(0, 160)}`
     if (existing !== undefined) return existing
     if (sessionCreateRef.current !== null) return sessionCreateRef.current
     const creating = transport
-      .invoke<{ sessionId: string }>('session.create', {
+      .invoke<{ sessionId: string; workspace?: string }>('session.create', {
         title: sessionTitleFromInput(title),
         ...(workspaceId === undefined ? {} : { workspace: workspaceId }),
       })
       .then((created) => {
+        // 新会话在第一条消息/第一张图片之前没有 id；一旦后端给它 id，
+        // 把同一份未发送草稿迁到真实 key，之后切走再回来还能找回。
+        const pending = draftsRef.current[NEW_DRAFT_KEY]
+        if (pending !== undefined) {
+          delete draftsRef.current[NEW_DRAFT_KEY]
+          draftsRef.current[created.sessionId] = {
+            text: inputRef.current,
+            attachments: attachmentsRef.current,
+          }
+        }
         setSessionId(created.sessionId)
         sessionIdRef.current = created.sessionId
+        if (created.workspace !== undefined) {
+          setWorkspaceId(created.workspace)
+          setWorkspaceDraft(true)
+        }
+        if (fixture === null) writeActiveSessionId(created.sessionId)
         return created.sessionId
       })
     sessionCreateRef.current = creating
@@ -744,7 +924,6 @@ ${payload.error.slice(0, 160)}`
 
   function addFiles(files: readonly File[]): void {
     if (files.length === 0) return
-    const epoch = attachmentEpoch.current
     const selected = files.map((file) => {
       const localId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `att-${Date.now()}-${Math.random()}`
       const problem = attachmentProblem({ name: file.name, mime: file.type, size: file.size })
@@ -758,6 +937,7 @@ ${payload.error.slice(0, 160)}`
           size: file.size,
           previewUrl: URL.createObjectURL(file),
           status: problem === undefined ? ('uploading' as const) : ('error' as const),
+          sourceFile: file,
           ...(problem === undefined ? {} : { error: problem }),
         } satisfies ComposerAttachment,
       }
@@ -765,6 +945,14 @@ ${payload.error.slice(0, 160)}`
     replaceAttachments([...attachmentsRef.current, ...selected.map((item) => item.draft)])
 
     const valid = selected.filter((item) => item.draft.status === 'uploading')
+    if (valid.length === 0) return
+    uploadAttachments(valid)
+  }
+
+  function uploadAttachments(
+    valid: Array<{ localId: string; file: File; draft: ComposerAttachment }>,
+    epoch = attachmentEpoch.current,
+  ): void {
     if (valid.length === 0) return
     void (async () => {
       let sid: string
@@ -804,6 +992,23 @@ ${payload.error.slice(0, 160)}`
         }
       }
     })()
+  }
+
+  function retryAttachment(localId: string): void {
+    const target = attachmentsRef.current.find((item) => item.localId === localId)
+    if (target?.sourceFile === undefined) {
+      showToast('这个附件没有可重试的本地文件，请重新选择')
+      return
+    }
+    const problem = attachmentProblem({ name: target.name, mime: target.mime, size: target.size })
+    if (problem !== undefined) {
+      showToast(problem)
+      return
+    }
+    const retry = { ...target, status: 'uploading' as const, error: undefined }
+    const next = attachmentsRef.current.map((item) => item.localId === localId ? retry : item)
+    replaceAttachments(next)
+    uploadAttachments([{ localId, file: target.sourceFile, draft: retry }])
   }
 
   function removeAttachment(localId: string): void {
@@ -867,8 +1072,9 @@ ${payload.error.slice(0, 160)}`
   }
 
   function clearComposer(): void {
-    setInput('')
+    replaceInput('')
     clearAttachments()
+    delete draftsRef.current[currentDraftKey()]
   }
 
   function queuedMessageOf(session: string, draft: ComposerDraft, interruptRunId?: string): QueuedMessage {
@@ -1055,10 +1261,21 @@ ${payload.error.slice(0, 160)}`
   function removeQueuedMessage(id: string): void {
     const sid = sessionIdRef.current
     if (sid === undefined) return
+    const current = queueOf(queueBySessionRef.current, sid)
+    const index = current.findIndex((message) => message.id === id)
+    const removed = current[index]
+    if (removed === undefined) return
     replaceQueue(removeQueuedState(queueBySessionRef.current, sid, id))
     if (queuedEditingRef.current?.sessionId === sid && queuedEditingRef.current.id === id) replaceQueuedEditing(undefined)
     if (queuedInsertingRef.current?.sessionId === sid && queuedInsertingRef.current.id === id) replaceQueuedInserting(undefined)
     markQueueBlocked(sid, false)
+    showToast('等待中的消息已移除', '撤销', () => {
+      if (queueOf(queueBySessionRef.current, sid).some((message) => message.id === id)) return
+      const next = [...queueOf(queueBySessionRef.current, sid)]
+      next.splice(Math.min(index, next.length), 0, removed)
+      replaceQueue({ ...queueBySessionRef.current, [sid]: next })
+      markQueueBlocked(sid, false)
+    })
   }
 
   function insertQueuedMessage(id: string): void {
@@ -1211,9 +1428,10 @@ ${payload.error.slice(0, 160)}`
    * "seq 比 lastSeq 小" 的判断丢掉。ref 也要在发请求之前写好 ——
    * 否则 read 回来的事件会被旧会话的过滤条件拦掉。
    */
-  async function selectSession(id: string) {
+  async function selectSession(id: string, options: { restoring?: boolean } = {}) {
     setView('chat')
     if (id === sessionId) return
+    rememberCurrentDraft()
     const targetSession = sessions.find((item) => item.sessionId === id)
     setWorkspaceId(targetSession?.workspace)
     setWorkspaceDraft(targetSession?.workspace !== undefined)
@@ -1229,10 +1447,16 @@ ${payload.error.slice(0, 160)}`
     replaceQueuedEditing(undefined)
     setSessionId(id)
     sessionIdRef.current = id
-    setInput('')
+    if (fixture === null) writeActiveSessionId(id)
+    restoreDraft(id)
+    setAttentionBySession((current) => {
+      if (current[id] === undefined) return current
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
     setSendError(undefined)
-    clearAttachments()
-    stickToBottom.current = true
+    stickToBottom.current = scrollPositionsRef.current[id]?.atBottom ?? true
     try {
       const history = await transport.invoke<Array<StreamEvent & { data?: { runId?: string } }>>('session.read', { sessionId: id })
       if (Array.isArray(history)) {
@@ -1249,7 +1473,25 @@ ${payload.error.slice(0, 160)}`
           if (ev.type === 'turn/ended') markRunEnded(id, ev.runId)
         }
       }
+      requestAnimationFrame(() => {
+        if (sessionIdRef.current !== id) return
+        const element = scrollRef.current
+        if (element === null) return
+        const saved = scrollPositionsRef.current[id]
+        if (saved !== undefined && !saved.atBottom) {
+          element.scrollTop = saved.top
+          stickToBottom.current = false
+        } else {
+          element.scrollTop = element.scrollHeight
+          stickToBottom.current = true
+        }
+      })
     } catch (err) {
+      if (options.restoring && sessionIdRef.current === id) {
+        clearActiveSessionId()
+        sessionIdRef.current = undefined
+        setSessionId(undefined)
+      }
       setSendError(err instanceof Error ? err.message : String(err))
     }
   }
@@ -1257,12 +1499,12 @@ ${payload.error.slice(0, 160)}`
   /**
    * 新会话 = **先把台面清空，会话等第一句话再建**。
    *
-   * 顶栏“新会话”只创建普通任务，不带目录归属。工作区会话必须从侧栏某个
-   * 工作区的 `＋` 进入，目录从创建那一刻就是确定的；只有尚未发出第一条消息时
-   * 还能在该工作区列表里确认选择。两类会话不再共用一个“先选目录”的入口。
+   * 顶栏“新会话”使用本机电脑默认根；显式工作区会话从侧栏某个工作区的
+   * `＋` 进入。只有尚未发出第一条消息时还能在工作区列表里调整归属。
    */
   function resetConversation(workspace?: string) {
     setView('chat')
+    rememberCurrentDraft()
     streamBatcher.cancel()
     store.actions.reset()
     setPendingQuestions([])
@@ -1272,18 +1514,41 @@ ${payload.error.slice(0, 160)}`
     setModelSwitchRequest(undefined)
     setModelSwitchError(undefined)
     replaceQueuedEditing(undefined)
+    sessionIdRef.current = undefined
+    inputRef.current = ''
     setInput('')
+    replaceAttachments([], false)
     setSendError(undefined)
-    clearAttachments()
+    delete draftsRef.current[NEW_DRAFT_KEY]
     setWorkspaceId(workspace)
     setWorkspaceDraft(workspace !== undefined)
-    sessionIdRef.current = undefined
     setSessionId(undefined)
+    stickToBottom.current = true
+    if (fixture === null) clearActiveSessionId()
   }
 
-  /** 顶栏的“新会话”永远是普通任务，不带目录归属。 */
+  /** 顶栏的“新会话”先显示本机电脑；第一次发送时由后端绑定当前默认根。 */
   function newSession() {
     resetConversation()
+  }
+
+  /** 有待处理事项时，优先留在当前会话；否则跳到最近一条需要处理的会话。 */
+  function openAttention(): void {
+    const current = sessionIdRef.current
+    const target = current !== undefined && attentionBySession[current] !== undefined
+      ? current
+      : Object.values(attentionBySession).sort((a, b) => b.at - a.at)[0]?.sessionId
+    if (target !== undefined && target !== NEW_DRAFT_KEY && target !== current) {
+      void selectSession(target)
+      return
+    }
+    if (target === current) {
+      requestAnimationFrame(() => {
+        const element = scrollRef.current
+        if (element !== null) element.scrollTop = element.scrollHeight
+        stickToBottom.current = true
+      })
+    }
   }
 
   /** 从某个工作区新建会话；目录归属只在这样进入时出现。 */
@@ -1291,12 +1556,13 @@ ${payload.error.slice(0, 160)}`
     resetConversation(workspace)
   }
 
-  function archiveSession(id: string, archived: boolean) {
+  function archiveSession(id: string, archived: boolean, notify = true) {
     setArchivedSessionIds((current) => {
       const next = archived ? [...new Set([...current, id])] : current.filter((item) => item !== id)
       writeArchivedSessions(next)
       return next
     })
+    if (notify) showToast(archived ? '会话已归档' : '会话已恢复', '撤销', () => archiveSession(id, !archived, false))
   }
 
   async function renameSession(id: string, title: string) {
@@ -1315,26 +1581,40 @@ ${payload.error.slice(0, 160)}`
   }
 
   async function deleteSession(id: string) {
-    try {
-      const result = await transport.invoke<{ ok?: boolean; nextSessionId?: unknown }>('session.delete', {
-        sessionId: id,
-      })
-      setSessions((current) => current.filter((session) => session.sessionId !== id))
-      setArchivedSessionIds((current) => {
-        if (!current.includes(id)) return current
-        const next = current.filter((item) => item !== id)
-        writeArchivedSessions(next)
-        return next
-      })
-      if (id === sessionId) {
-        const next = typeof result.nextSessionId === 'string' && result.nextSessionId !== id ? result.nextSessionId : undefined
-        if (next === undefined) newSession()
-        else await selectSession(next)
-      }
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : String(err))
-      throw err
+    const target = sessionsRef.current.find((session) => session.sessionId === id)
+    if (target === undefined) return
+    const remaining = sessionsRef.current.filter((session) => session.sessionId !== id)
+    setSessions((current) => current.filter((session) => session.sessionId !== id))
+    setArchivedSessionIds((current) => {
+      if (!current.includes(id)) return current
+      const next = current.filter((item) => item !== id)
+      writeArchivedSessions(next)
+      return next
+    })
+    if (id === sessionIdRef.current) {
+      const next = remaining[0]
+      if (next === undefined) newSession()
+      else void selectSession(next.sessionId)
     }
+    let settled = false
+    const timer = setTimeout(() => {
+      settled = true
+      delete pendingDeleteTimers.current[id]
+      void transport.invoke('session.delete', { sessionId: id }).catch((err: unknown) => {
+        setSessions((current) => sortSessionsByActivity([target, ...current]))
+        setSendError(`删除会话失败: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }, 5000)
+    pendingDeleteTimers.current[id] = timer
+    showToast(`已删除「${target.title}」`, '撤销', () => {
+      if (settled) {
+        showToast('删除已经完成，无法撤销')
+        return
+      }
+      clearTimeout(pendingDeleteTimers.current[id])
+      delete pendingDeleteTimers.current[id]
+      setSessions((current) => sortSessionsByActivity([target, ...current.filter((session) => session.sessionId !== id)]))
+    })
   }
 
   /**
@@ -1442,15 +1722,28 @@ ${payload.error.slice(0, 160)}`
    * `context` 缺 = 这一轮还没跑过（或内核没报 usage）。
    */
   const lastUsage = [...messages].reverse().find((m) => m.usage !== undefined)?.usage
+  /** 上下文卡片的缓存读数来自最近一轮；没有供应商字段就不画这一行。 */
+  const tokenUsage: ContextTokenUsage | undefined = lastUsage === undefined
+    ? undefined
+    : {
+        inputTokens: lastUsage.in,
+        ...(lastUsage.out === undefined ? {} : { outputTokens: lastUsage.out }),
+        ...(lastUsage.cacheRead === undefined ? {} : { cacheReadTokens: lastUsage.cacheRead }),
+        ...(lastUsage.cacheWrite === undefined ? {} : { cacheWriteTokens: lastUsage.cacheWrite }),
+        ...(lastUsage.reasoning === undefined ? {} : { reasoningTokens: lastUsage.reasoning }),
+      }
+  const legacyInput = lastUsage === undefined
+    ? undefined
+    : lastUsage.lastInput ?? lastUsage.in
   const context = contextStatus !== undefined
     ? {
         used: contextStatus.usedTokens,
         ...(contextStatus.contextWindow === undefined ? {} : { total: contextStatus.contextWindow }),
       }
-    : lastUsage === undefined
+    : legacyInput === undefined
       ? undefined
       : {
-          used: lastUsage.in,
+          used: legacyInput,
           ...(model !== undefined && windows[model] !== undefined ? { total: windows[model] } : {}),
         }
 
@@ -1629,6 +1922,7 @@ ${payload.error.slice(0, 160)}`
     contextPending: sessionId === undefined,
     contextLoading,
     compactContext,
+    ...(tokenUsage === undefined ? {} : { tokenUsage }),
     ...(git === undefined ? {} : { git }),
   }
 
@@ -1636,7 +1930,7 @@ ${payload.error.slice(0, 160)}`
     ...(sessionId === undefined ? {} : { sessionId }),
     ensureSession: (title?: string) => ensureSession(title ?? '新会话'),
     value: input,
-    setValue: setInput,
+    setValue: replaceInput,
     send: () => void send(input),
     sendNow: () => sendNow(input),
     stop: stopCurrent,
@@ -1657,9 +1951,10 @@ ${payload.error.slice(0, 160)}`
     attachments,
     addFiles,
     removeAttachment,
+    retryAttachment,
     referenceRoot,
     listFiles,
-    insertReference: (path: string) => setInput((current) => appendReference(current, path)),
+    insertReference: (path: string) => replaceInput((current) => appendReference(current, path)),
     approval: approval
       ? {
           command: approval.command,
@@ -1741,6 +2036,11 @@ ${payload.error.slice(0, 160)}`
     // 卡片画在输入框正上方 (布局负责画, 状态在宿主)
     question: questionPrompt,
     pluginNavCount,
+    attention: {
+      count: Object.keys(attentionBySession).length,
+      sessionIds: Object.keys(attentionBySession),
+      open: openAttention,
+    },
     ...(questionNotice ? { questionNotice } : {}),
     dismissQuestionNotice: () => setQuestionNotice(undefined),
     Slot,
@@ -1825,6 +2125,8 @@ ${payload.error.slice(0, 160)}`
           }
         />
 
+        <Slot name="shell.overlay" props={api} />
+
         {workspacePickError && (
           <div className={styles.workspacePickError} role="alert">
             <span>选择文件夹失败：{workspacePickError}</span>
@@ -1832,6 +2134,20 @@ ${payload.error.slice(0, 160)}`
           </div>
         )}
       </SlotScopeProvider>
+      {toast !== undefined && (
+        <UndoToast
+          key={toast.id}
+          text={toast.text}
+          {...(toast.actionLabel === undefined ? {} : { actionLabel: toast.actionLabel })}
+          {...(toast.action === undefined ? {} : {
+            onAction: () => {
+              setToast(undefined)
+              toast.action?.()
+            },
+          })}
+          onClose={() => setToast(undefined)}
+        />
+      )}
     </TooltipProvider>
   )
 }

@@ -1,0 +1,28 @@
+/*
+ * 飞行片。只引用 alias / specific token —— scripts/lint-tokens.mjs 强制。
+ *
+ * 一条规矩: 逐帧动画只动 transform 与 opacity。这里连 transition 都没有 ——
+ * 位置和缩放全由 useFlight 的 WAAPI 关键帧驱动, CSS 只负责长相。
+ */
+
+.chip {
+  position: fixed;
+  z-index: var(--meng-specific-z-overlay);
+  width: 22px;
+  height: 22px;
+  border-radius: var(--meng-specific-radius-full);
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+/* 用户消息: 用「可点」的那个色 —— 它是用户动作的回声。 */
+.message {
+  background: var(--meng-alias-accent);
+  box-shadow: 0 0 0 4px var(--meng-alias-accent-subtle);
+}
+
+/* 后台任务落定: 用「正在动」的那个色 —— 它是后台的回声。 */
+.job {
+  background: var(--meng-alias-live);
+  box-shadow: 0 0 0 4px var(--meng-alias-live-subtle);
+}

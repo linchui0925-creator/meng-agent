@@ -56,6 +56,14 @@ export interface ExecStream {
 }
 
 /** 一次前台执行的结果。非零退出 / 超时 / 中断都在这里, 都不是异常 */
+export type ExecSandboxMode = 'workspace-write' | 'danger-full-access'
+
+export interface ExecSandboxInfo {
+  kind: 'seatbelt' | 'bubblewrap' | 'none'
+  enforced: boolean
+  detail?: string
+}
+
 export interface ExecResult {
   exitCode: number | null
   /** 被哪个信号收掉的 (SIGTERM / SIGKILL / SIGINT); 正常退出为 null */
@@ -67,12 +75,18 @@ export interface ExecResult {
   timeoutMs: number
   stdout: ExecStream
   stderr: ExecStream
+  /** 本次命令实际使用的系统级隔离。可选只为兼容旧的执行器实现。 */
+  sandbox?: ExecSandboxInfo
 }
 
 /** 调用方给的请求。字段可以缺, resolve 负责补齐 */
 export interface ExecRequest {
   command: string
   workdir?: string
+  /** 本次命令可写的会话工作区根；workdir 可以是它下面的子目录。 */
+  workspace?: string
+  /** 缺省 workspace-write。danger-full-access 必须由上层显式授权。 */
+  sandbox?: ExecSandboxMode
   timeoutMs?: number
   stdin?: string
   env?: Record<string, string>
@@ -85,6 +99,9 @@ export interface ExecSpec {
   command: string
   /** 绝对路径 */
   workdir: string
+  /** 绝对路径。系统沙箱据此放行整个会话工作区。 */
+  workspace: string
+  sandbox: ExecSandboxMode
   timeoutMs: number
   stdoutMaxBytes: number
   stdin?: string
@@ -144,6 +161,8 @@ export const EXEC_CODE = {
   INVALID: 'EXEC_INVALID',
   /** 进程根本没起来 (bash 不在 PATH / 权限不足)。环境的错, 可以重试 */
   SPAWN_FAILED: 'EXEC_SPAWN_FAILED',
+  /** 部署要求系统沙箱，但当前平台没有可用隔离器。 */
+  SANDBOX_UNAVAILABLE: 'EXEC_SANDBOX_UNAVAILABLE',
 } as const
 
 export type ExecCode = (typeof EXEC_CODE)[keyof typeof EXEC_CODE]

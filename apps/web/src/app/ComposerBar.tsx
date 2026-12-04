@@ -24,15 +24,17 @@
  * 拿不到时这一格**直接不渲染**，而不是画一个"未连接 / 未知"的灰条：
  * 灰条会让人以为功能坏了，而它其实只是还没有数据。
  *
- * ── 普通任务与工作区会话必须分开 ──
- * 顶栏“新会话”是普通任务，不出现目录选择。只有从某个工作区的 `＋` 进入时，
- * 才显示目录归属；第一句话发出去后它也会收起，会话固定挂到那个工作区下面。
+ * ── 默认电脑与显式工作区必须分开 ──
+ * 顶栏“新会话”使用「本机电脑」默认根，不要求先选目录。只有从某个工作区的
+ * `＋` 进入时，才换成那个显式目录；第一句话发出去后归属就固定下来。
  *
  * 弹层是自己写的（`Popover`），因为 `@meng/ui` 里没有 Menu/Popover —— 引一个
  * 带定位引擎的库为这六个小弹层不值当。这里只需要"贴着按钮上方、点外面关、Esc 关"。
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+
+import { arcPath, ringArcs, simpleRingSpec, useHoverMachine } from '@meng/ui'
 
 import { ChevronIcon, FolderIcon, ShieldIcon, BranchIcon } from './icons.tsx'
 import { ContextPanel } from './ContextPanel.tsx'
@@ -41,6 +43,7 @@ import { workspaceLabelOf, type Workspace } from './workspaces.ts'
 import styles from './ComposerBar.module.css'
 
 import type { ComposerControls, ComposerModelGroup, ComposerModelInfo } from './layout.ts'
+import { levelFill, levelOf, type Level } from './levels.ts'
 
 type Menu = 'workspace' | 'permission' | 'model' | 'effort' | 'context'
 
@@ -48,15 +51,25 @@ export function ComposerBar({ controls }: { controls: ComposerControls }) {
   const [open, setOpen] = useState<Menu>()
   const [fullPermissionWarning, setFullPermissionWarning] = useState(false)
   const [hoveredModel, setHoveredModel] = useState<{ group: ComposerModelGroup; model: ComposerModelInfo }>()
-  const hoverArmed = useRef(false)
   const root = useRef<HTMLDivElement>(null)
 
-  // 菜单刚展开时鼠标可能正好落在某一项上，不能把那次误当成“用户悬停”。
+  /*
+    模型信息卡用「可打断的悬停开合」而不是 :hover / 立即显示:
+      · 鼠标从列表滑到卡片中间有空隙, :hover 会在那一瞬间判成移出, 卡片闪一下又收回去;
+      · 菜单刚展开时鼠标可能正好落在某一项上 —— 120ms 的打开延迟就是「用户是不是真的想看」的判据,
+        原来那个 80ms 的 hoverArmed 开关做的是同一件事, 现在由状态机统一管 (还能被打断)。
+  */
+  const hover = useHoverMachine({ hoverDelayMs: 120, collapseDelayMs: 260 })
+
+  // 菜单关掉时把卡片一起收掉, 否则会留下一张指着已经不存在的列表的卡。
   useEffect(() => {
-    if (open !== 'model') return
-    const timer = window.setTimeout(() => { hoverArmed.current = true }, 80)
-    return () => window.clearTimeout(timer)
-  }, [open])
+    if (open !== 'model') hover.collapse()
+  }, [open, hover.collapse])
+
+  // 面板收起的同一帧把选中的模型也清掉 —— 卡片不该留着上一条的数据等下一次展开。
+  useEffect(() => {
+    if (!hover.open) setHoveredModel(undefined)
+  }, [hover.open])
 
   // 点外面 / Esc 关。挂在 document 上而不是 onBlur: 弹层里的按钮点下去时
   // 输入框会先失焦，用 blur 关会在点击生效之前就把它卸掉
@@ -172,31 +185,8 @@ export function ComposerBar({ controls }: { controls: ComposerControls }) {
       </div>
 
 
-      {showTail && (
-        <div className={styles.tail}>
-          <span className={styles.anchor}>
-            <ContextMeter
-              status={controls.contextStatus}
-              legacy={controls.context}
-              pending={controls.contextPending === true}
-              loading={controls.contextLoading === true}
-              active={open === 'context'}
-              onClick={() => toggle('context')}
-            />
-            {open === 'context' && controls.contextStatus !== undefined && (
-              <Popover align="right" context>
-                <ContextPanel
-                  status={controls.contextStatus}
-                  {...(controls.compactContext === undefined ? {} : { compact: controls.compactContext })}
-                  onClose={() => setOpen(undefined)}
-                />
-              </Popover>
-            )}
-          </span>
-        </div>
-      )}
-
-      {/* 模型组是最后一组，和发送键相邻；上下文读数在它左边。 */}
+      {/* 顺序: 环境 → 模型/思考 → 上下文读数 → 发送。模型属于「怎么跑」, 留在左边;
+          上下文是读数, 和发送键一起靠右。 */}
       {showEnv && showModel && <span className={styles.sep} aria-hidden="true" />}
 
       <div className={styles.group} data-group="model">
@@ -207,9 +197,7 @@ export function ComposerBar({ controls }: { controls: ComposerControls }) {
               label={controls.model ?? '默认模型'}
               active={open === 'model'}
               onClick={() => {
-                // 先关掉悬停判定，等菜单稳定后再允许；否则菜单在鼠标下展开会
-                // 直接冒出一张用户没主动看的信息卡。
-                hoverArmed.current = false
+                hover.collapse()
                 setHoveredModel(undefined)
                 toggle('model')
               }}
@@ -250,13 +238,16 @@ export function ComposerBar({ controls }: { controls: ComposerControls }) {
                               className={styles.menuItem}
                               data-model-option={m.id}
                               data-model-provider={group.id}
-                              onMouseEnter={() => {
-                                if (hoverArmed.current) setHoveredModel({ group, model: m })
+                              onPointerEnter={() => {
+                                setHoveredModel({ group, model: m })
+                                hover.enter()
                               }}
+                              onPointerLeave={() => hover.leave()}
                               onFocus={() => {
-                                if (hoverArmed.current) setHoveredModel({ group, model: m })
+                                setHoveredModel({ group, model: m })
+                                hover.enter()
                               }}
-                              onMouseLeave={() => setHoveredModel(undefined)}
+                              onBlur={() => hover.leave()}
                               onClick={() => {
                                 controls.setModel(m.id)
                                 setOpen(undefined)
@@ -270,7 +261,11 @@ export function ComposerBar({ controls }: { controls: ComposerControls }) {
                       ))}
                     </div>
                   </div>
-                  <ModelInfoCard hovered={hoveredModel} />
+                  <ModelInfoCard
+                    hovered={hover.open ? hoveredModel : undefined}
+                    onPointerEnter={hover.enter}
+                    onPointerLeave={hover.leave}
+                  />
                 </div>
               </Popover>
             )}
@@ -331,6 +326,31 @@ export function ComposerBar({ controls }: { controls: ComposerControls }) {
         )}
       </div>
 
+      {showTail && (
+        <div className={styles.tail}>
+          <span className={styles.anchor}>
+            <ContextMeter
+              status={controls.contextStatus}
+              legacy={controls.context}
+              pending={controls.contextPending === true}
+              loading={controls.contextLoading === true}
+              active={open === 'context'}
+              onClick={() => toggle('context')}
+            />
+            {open === 'context' && controls.contextStatus !== undefined && (
+              <Popover align="right" context>
+                <ContextPanel
+                  status={controls.contextStatus}
+                  {...(controls.tokenUsage === undefined ? {} : { usage: controls.tokenUsage })}
+                  {...(controls.compactContext === undefined ? {} : { compact: controls.compactContext })}
+                  onClose={() => setOpen(undefined)}
+                />
+              </Popover>
+            )}
+          </span>
+        </div>
+      )}
+
       <PermissionWarningDialog
         open={fullPermissionWarning}
         onCancel={() => setFullPermissionWarning(false)}
@@ -379,6 +399,15 @@ function Chip({
 }
 
 /**
+ * 上下文环的几何。模块级常量: 它不随任何状态变, 没必要每次渲染重算一遍。
+ * 尺寸跟 `.contextOrb` 的 30px 对齐。
+ */
+const CONTEXT_RING_SIZE = 28
+const CONTEXT_RING = ringArcs('rings', 1, simpleRingSpec(CONTEXT_RING_SIZE, 2.4))[0]
+const CONTEXT_RING_WIDTH = CONTEXT_RING?.width ?? 2.4
+const CONTEXT_RING_PATH = CONTEXT_RING === undefined ? '' : arcPath(CONTEXT_RING_SIZE / 2, CONTEXT_RING, 0, 360)
+
+/**
  * 上下文用量。
  *
  * 只画**已知**的部分: 知道窗口多大才画进度条，只知道用了多少就只写数字。
@@ -404,14 +433,25 @@ function ContextMeter({
   const pct = total !== undefined && total > 0 ? Math.min(100, Math.round((used / total) * 100)) : undefined
   const high = status?.thresholdTokens === undefined ? (pct ?? 0) >= 85 : used >= status.thresholdTokens
   const unavailable = pending || loading
-  const ringColor = high ? 'var(--meng-alias-warning)' : 'var(--meng-alias-accent)'
-  const ring = pct === undefined
-    ? undefined
-    : `conic-gradient(${ringColor} ${pct}%, var(--meng-alias-border-l1) 0)`
+  const knobAngle = ((pct ?? 0) / 100) * Math.PI * 2
+  const knobRadius = CONTEXT_RING?.radius ?? 0
+  const knob = pct !== undefined && pct > 0
+    ? {
+        cx: CONTEXT_RING_SIZE / 2 + Math.sin(knobAngle) * knobRadius,
+        cy: CONTEXT_RING_SIZE / 2 - Math.cos(knobAngle) * knobRadius,
+      }
+    : undefined
+  /*
+    颜色走 levels.ts 的三档, 和状态岛 / 上下文面板同一个口径 —— 同一个百分比在三个地方
+    出现三种颜色, 用户就得靠猜。`high` 仍保留: 它是「该动手了」的语义 (含阈值已到),
+    而等级只管颜色。
+  */
+  const level: Level = high ? (status?.thresholdTokens !== undefined ? 'critical' : 'warning') : levelOf(pct ?? 0)
   return (
     <button
       type="button"
       className={styles.context}
+      style={{ '--context-level': levelFill(level) } as CSSProperties}
       data-context={unavailable ? 'pending' : pct === undefined ? 'used' : high ? 'high' : 'ok'}
       data-context-button=""
       data-active={active ? '' : undefined}
@@ -421,16 +461,85 @@ function ContextMeter({
       aria-expanded={active}
       title={pending ? '发送第一条消息后可查看上下文' : loading ? '正在读取上下文状态' : `当前上下文约 ${used}${total !== undefined ? ` / ${total}` : ''} tokens；包含系统提示、工具说明和会话历史`}
       onClick={onClick}
+      onPointerMove={(event) => {
+        const rect = event.currentTarget.getBoundingClientRect()
+        event.currentTarget.style.setProperty('--context-x', `${((event.clientX - rect.left) / rect.width) * 100}%`)
+        event.currentTarget.style.setProperty('--context-y', `${((event.clientY - rect.top) / rect.height) * 100}%`)
+      }}
+      onPointerLeave={(event) => {
+        event.currentTarget.style.removeProperty('--context-x')
+        event.currentTarget.style.removeProperty('--context-y')
+      }}
     >
       <span className={styles.contextOrb} aria-hidden="true">
-        {!unavailable && pct !== undefined && <span className={styles.contextRing} style={{ background: ring }} />}
-        <span className={styles.contextValue}>
-          {pending ? '·' : loading ? '…' : pct !== undefined ? `${pct}%` : formatTokens(used)}
-        </span>
+        {/*
+          环从 conic-gradient 换成 SVG: conic 的扇形边缘在 8.5px 的小环上是一圈锯齿,
+          而且它没有轨道 —— 「用了 30%」和「用了 3%」在小尺寸下几乎看不出区别。
+          SVG 轨道 + pathLength=1 让「画到百分之几」只是一个数字。
+        */}
+        {!unavailable && pct !== undefined && CONTEXT_RING_PATH !== '' && (
+          <svg className={styles.contextRing} width={CONTEXT_RING_SIZE} height={CONTEXT_RING_SIZE} viewBox={`0 0 ${CONTEXT_RING_SIZE} ${CONTEXT_RING_SIZE}`}>
+            <defs>
+              <linearGradient id="context-meter-gradient" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" style={{ stopColor: levelFill(level), stopOpacity: .38 }} />
+                <stop offset=".72" style={{ stopColor: levelFill(level), stopOpacity: .9 }} />
+                <stop offset="1" style={{ stopColor: levelFill(level) }} />
+              </linearGradient>
+            </defs>
+            <path className={styles.contextTrack} d={CONTEXT_RING_PATH} strokeWidth={CONTEXT_RING_WIDTH} />
+            {pct > 0 && (
+              <>
+                <path
+                  className={styles.contextArcHalo}
+                  d={CONTEXT_RING_PATH}
+                  pathLength={1}
+                  strokeDasharray={1}
+                  strokeDashoffset={1 - pct / 100}
+                  style={{ stroke: levelFill(level) }}
+                />
+                <path
+                  className={styles.contextArc}
+                  d={CONTEXT_RING_PATH}
+                  strokeWidth={CONTEXT_RING_WIDTH}
+                  pathLength={1}
+                  strokeDasharray={1}
+                  strokeDashoffset={1 - pct / 100}
+                  style={{ stroke: 'url(#context-meter-gradient)' }}
+                />
+              </>
+            )}
+            {knob !== undefined && (
+              <circle
+                className={styles.contextKnob}
+                cx={knob.cx}
+                cy={knob.cy}
+                r={1.5}
+                style={{ fill: levelFill(level) }}
+              />
+            )}
+          </svg>
+        )}
+        {!unavailable && pct !== undefined ? (
+          <span className={styles.contextPercent}>{pct}<small>%</small></span>
+        ) : (
+          <span className={styles.contextValue}>
+            {pending ? '·' : loading ? '…' : formatTokens(used)}
+          </span>
+        )}
       </span>
       {!unavailable && (
         <span className={styles.contextTip} role="tooltip">
-          {formatTokens(used)}{total !== undefined ? ` / ${formatTokens(total)}` : ''} tokens{high ? ' · 建议整理' : ''}
+          <span className={styles.contextTipHead}>
+            <i style={{ background: levelFill(level) }} aria-hidden="true" />
+            <b>{pct === undefined ? formatTokens(used) : `${pct}%`}</b>
+            <span>{pct === undefined ? 'tokens' : '上下文'}</span>
+          </span>
+          {pct !== undefined && (
+            <span className={styles.contextTipMeta}>
+              {formatTokens(used)}{total !== undefined ? ` / ${formatTokens(total)}` : ''} tokens
+              {high && <em>建议整理</em>}
+            </span>
+          )}
         </span>
       )}
     </button>
@@ -462,11 +571,26 @@ function Popover({ children, wide = false, align = 'left', context = false }: { 
 }
 
 /** 只有鼠标停在模型上时才出现；没有悬停就不渲染卡片。 */
-function ModelInfoCard({ hovered }: { hovered?: { group: ComposerModelGroup; model: ComposerModelInfo } }) {
+function ModelInfoCard({
+  hovered,
+  onPointerEnter,
+  onPointerLeave,
+}: {
+  hovered?: { group: ComposerModelGroup; model: ComposerModelInfo }
+  /** 卡片自己也是悬停区: 指针从列表滑到卡片上时不能判成「移出」。 */
+  onPointerEnter: () => void
+  onPointerLeave: () => void
+}) {
   if (hovered === undefined) return null
   const { group, model } = hovered
   return (
-    <aside className={styles.modelInfo} data-model-info="" data-model-info-provider={group.id}>
+    <aside
+      className={styles.modelInfo}
+      data-model-info=""
+      data-model-info-provider={group.id}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
+    >
       <div className={styles.modelInfoHead}>
         <span className={styles.modelInfoProvider}>{group.name}</span>
         <span className={styles.modelInfoName}>{model.name || model.id}</span>
@@ -583,12 +707,6 @@ function WorkspaceMenu({
         新建工作区
       </button>
 
-      {/*
-        一句必须说清的话（B-28 的边界）：目录目前只是**归属标记**，
-        工具仍然在 `sandbox.root` 里读写。不说的话，用户会以为"在项目 A 里开的会话
-        只会动 A"，而它可能动的是别处 —— 这是会弄坏东西的误解。
-      */}
-      <p className={styles.menuNote}>目录目前只标归属：工具仍在设置页那个「工作区根目录」里跑。</p>
     </div>
   )
 }

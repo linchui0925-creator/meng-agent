@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@meng/core": "workspace:*",
+    "@meng/prompt": "workspace:*",
     "@meng/questions": "workspace:*",
     "@meng/session": "workspace:*",
     "@meng/tools": "workspace:*",

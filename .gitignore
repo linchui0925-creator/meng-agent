@@ -43,3 +43,10 @@ apps/desktop/dist/
 # 本机运行数据和临时脚本，不进公开仓库
 /4782/
 /time_reminder.sh
+
+# 插件构建产物，不进公开仓库
+**/dist-package/
+artifacts/
+draw_self.py
+scripts/shoot-right-pane.mjs
+xianmei-self-portrait.png

@@ -11,7 +11,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:web": "tsc -p tsconfig.web.json --noEmit",
-    "dev": "node --use-env-proxy --experimental-strip-types apps/server/src/main.ts",
+    "dev": "node --env-file-if-exists=.env.local --use-env-proxy --experimental-strip-types apps/server/src/main.ts",
     "graph": "node --experimental-strip-types apps/server/src/main.ts graph",
     "lint:tokens": "node scripts/lint-tokens.mjs",
     "build:plugins": "cd apps/web && ./node_modules/.bin/vite build --config vite.plugin.config.ts",

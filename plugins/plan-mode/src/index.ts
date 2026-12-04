@@ -1,11 +1,12 @@
 import type { Ctx, Disposer } from '@meng/core'
+import type { PromptService } from '@meng/prompt'
 import type { QuestionsService } from '@meng/questions'
 import type { SessionEvent, SessionService } from '@meng/session'
 import type { PreDecision, ToolCall, ToolDef, ToolService } from '@meng/tools'
 import { HttpError, type WebService } from '@meng/web'
 
 export const name = 'meng-plugin-plan-mode'
-export const inject = ['session', 'tools', 'questions']
+export const inject = ['session', 'tools', 'questions', 'prompt']
 
 export interface PlanState {
   active: boolean
@@ -55,7 +56,7 @@ export function apply(ctx: Ctx): Disposer {
   const session = ctx.get<SessionService>('session')
   const tools = ctx.get<ToolService>('tools')
   const questions = ctx.get<QuestionsService>('questions')
-  const prompt = ctx.get<{ section(section: { id: string; order: number; render: (ctx: Ctx, input?: { sessionId?: string }) => string }): Disposer }>('prompt')
+  const prompt = ctx.get<PromptService>('prompt')
   if (!session || !tools || !questions || !prompt) throw new Error('plan-mode 需要 session / tools / questions / prompt')
 
   const offs: Disposer[] = []
@@ -66,7 +67,7 @@ export function apply(ctx: Ctx): Disposer {
     if (!state.active) return next()
     return {
       allow: false as const,
-      reason: 'Plan 模式只允许调研和提交计划；该工具会修改状态或文件。先调用 exit_plan_mode 并取得用户批准。',
+      reason: 'Plan mode permits research and plan submission only. This tool changes state or files. Call exit_plan_mode and obtain user approval first.',
     }
   }, { priority: 95 }))
 
@@ -78,9 +79,9 @@ export function apply(ctx: Ctx): Disposer {
     mutates: true,
     async handler(_args, _ctx, call) {
       const sessionId = call?.sessionId
-      if (!sessionId) return { ok: false, text: '', error: '缺少会话归属' }
+      if (!sessionId) return { ok: false, text: '', error: 'Session ownership is missing.' }
       if (planOf(session, sessionId).active) {
-        return { ok: true, text: '当前已经在 Plan 模式，只做只读调研并提交完整方案。' }
+        return { ok: true, text: 'Plan mode is already active. Continue read-only research and submit the complete plan.' }
       }
       if (!explicitPlanRequest(session, sessionId)) {
         const resolution = await questions.ask({
@@ -97,15 +98,15 @@ export function apply(ctx: Ctx): Disposer {
           runId: call?.runId,
           signal: call?.signal,
         })
-        if (resolution.outcome === 'timeout') return { ok: false, text: '', error: '进入计划模式确认超时，未切换模式' }
-        if (resolution.outcome === 'aborted') return { ok: false, text: '', error: '进入计划模式确认被中止，未切换模式' }
-        if (resolution.outcome === 'failed') return { ok: false, text: '', error: `进入计划模式确认失败: ${resolution.error ?? '未知错误'}` }
-        if (resolution.outcome !== 'approved') return { ok: false, text: '', error: '用户未批准进入计划模式' }
+        if (resolution.outcome === 'timeout') return { ok: false, text: '', error: 'Plan mode confirmation timed out; mode unchanged.' }
+        if (resolution.outcome === 'aborted') return { ok: false, text: '', error: 'Plan mode confirmation was aborted; mode unchanged.' }
+        if (resolution.outcome === 'failed') return { ok: false, text: '', error: `Plan mode confirmation failed: ${resolution.error ?? 'unknown error'}` }
+        if (resolution.outcome !== 'approved') return { ok: false, text: '', error: 'The user did not approve entering plan mode.' }
       }
       appendMode(session, sessionId, true)
       return {
         ok: true,
-        text: '已进入 Plan 模式。先完成只读调研，再调用 exit_plan_mode 提交完整方案；批准前不要写入、编辑或执行会改文件的命令。',
+        text: 'Plan mode is active. Complete read-only research, then call exit_plan_mode with the complete plan. Do not write, edit, or run mutating commands before approval.',
       }
     },
   }))
@@ -117,7 +118,7 @@ export function apply(ctx: Ctx): Disposer {
     parameters: {
       type: 'object',
       properties: {
-        plan: { type: 'string', description: '完整 Markdown 计划，以一级标题开头' },
+        plan: { type: 'string', description: 'Complete Markdown plan beginning with a level-one heading.' },
       },
       required: ['plan'],
       additionalProperties: false,
@@ -127,9 +128,9 @@ export function apply(ctx: Ctx): Disposer {
     async handler(args, _ctx, call) {
       const sessionId = call?.sessionId
       if (!sessionId) return { ok: false, text: '', error: '缺少会话归属' }
-      if (!planOf(session, sessionId).active) return { ok: false, text: '', error: '当前不在 Plan 模式' }
+      if (!planOf(session, sessionId).active) return { ok: false, text: '', error: 'Plan mode is not active.' }
       const plan = String(args.plan ?? '').trim()
-      if (!plan) return { ok: false, text: '', error: '计划正文不能为空' }
+      if (!plan) return { ok: false, text: '', error: 'Plan content cannot be empty.' }
       const resolution = await questions.ask({
         kind: 'approval',
         title: '批准计划',
@@ -149,14 +150,14 @@ export function apply(ctx: Ctx): Disposer {
         session.append(sessionId, 'plan/submitted', { plan })
         return { ok: true, text: 'Plan approved. Execute it step by step and verify each step.' }
       }
-      if (resolution.outcome === 'timeout') return { ok: false, text: '', error: '计划审批超时，仍在 Plan 模式' }
-      if (resolution.outcome === 'aborted') return { ok: false, text: '', error: '计划审批被中止，仍在 Plan 模式' }
-      const note = resolution.note ? `\n用户意见: ${resolution.note}` : ''
-      return { ok: false, text: '', error: `用户暂未批准计划。继续留在 Plan 模式并修改方案。${note}` }
+      if (resolution.outcome === 'timeout') return { ok: false, text: '', error: 'Plan approval timed out; plan mode remains active.' }
+      if (resolution.outcome === 'aborted') return { ok: false, text: '', error: 'Plan approval was aborted; plan mode remains active.' }
+      const note = resolution.note ? `\nUser note: ${resolution.note}` : ''
+      return { ok: false, text: '', error: `The user has not approved the plan. Stay in plan mode and revise it.${note}` }
     },
   }))
 
-  offs.push(prompt.section({
+  offs.push(prompt.runtimeSection({
     id: 'plan/mode',
     order: 118,
     render: (_ctx, input) => {
@@ -168,6 +169,7 @@ export function apply(ctx: Ctx): Disposer {
         'Resolve discoverable facts by inspection. Ask the user only about user-owned choices or material ambiguity that inspection cannot answer.',
         'Start with a short plan outline, then refine it as you learn. Do not explore exhaustively before asking the user.',
         'A complete plan covers the context, goal and success criteria, files to change, existing code to reuse, implementation steps, verification, and assumptions.',
+        'Do not create or update Todo while planning. Todo is the execution checklist after this plan is approved.',
         'When ready, call exit_plan_mode with the complete plan. Do not request approval in a normal reply.',
       ].join('\n')
     },

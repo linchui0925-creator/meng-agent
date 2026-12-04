@@ -1,0 +1,134 @@
+/*
+ * 桌宠样式。
+ *
+ * 颜色只走 --meng-alias-* (随主题变), 结构用固定值。
+ * 这张表由 client-entry 注入, 并带 data-plugin="meng-pet" 标记 ——
+ * 宿主 invalidate 时只回收带自己标记的 style, 不打标 = 卸载后样式永久残留。
+ */
+
+.meng-pet-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  /* 整层不接事件, 只有桌宠自己接 —— 否则这层会挡住整个界面 */
+  pointer-events: none;
+  font-family: var(--meng-specific-font-sans, system-ui, -apple-system, sans-serif);
+}
+
+.meng-pet {
+  position: absolute;
+  width: 96px;
+  height: 96px;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.meng-pet[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+.meng-pet__art {
+  animation: meng-pet-breathe 3.6s var(--meng-specific-ease, ease-in-out) infinite;
+  transform-origin: 50% 82%;
+  filter: drop-shadow(0 6px 14px var(--meng-alias-scrim));
+}
+
+.meng-pet__body {
+  fill: var(--meng-alias-accent);
+}
+
+.meng-pet__tuft {
+  fill: var(--meng-alias-accent-hover);
+}
+
+.meng-pet__eye {
+  fill: var(--meng-alias-fg-on-accent);
+}
+
+.meng-pet__mouth {
+  fill: var(--meng-alias-fg-on-accent);
+  stroke: var(--meng-alias-fg-on-accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.meng-pet__cheek {
+  fill: var(--meng-alias-accent-subtle);
+  opacity: 0.9;
+}
+
+.meng-pet__bubble {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 240px;
+  padding: 8px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--meng-alias-border-l1);
+  background: var(--meng-alias-bg-glass-strong);
+  box-shadow: var(--meng-alias-shadow-md);
+  color: var(--meng-alias-fg-primary);
+  font-size: 13px;
+  line-height: 1.45;
+  pointer-events: auto;
+  cursor: default;
+  animation: meng-pet-bubble-in 180ms ease-out;
+  z-index: 1;
+}
+
+/* 气泡尾巴: 一个用边框画的三角, 颜色跟着气泡底 */
+.meng-pet__bubble::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  width: 0;
+  height: 0;
+  margin-left: -6px;
+  border: 6px solid transparent;
+  border-top-color: var(--meng-alias-bg-glass-strong);
+}
+
+@keyframes meng-pet-breathe {
+  0%,
+  100% {
+    transform: scale(1) translateY(0);
+  }
+  50% {
+    transform: scale(1.035) translateY(-2px);
+  }
+}
+
+@keyframes meng-pet-bubble-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+/*
+ * 动效开关。
+ *
+ * 宿主把动效偏好写在 <html data-motion="reduced"> 上 (见 apps/web/src/presentation.ts),
+ * 而系统级「减少动态效果」是另一条路 —— 两条都得认, 少一条就有一半用户被无视。
+ */
+html[data-motion='reduced'] .meng-pet__art,
+html[data-motion='reduced'] .meng-pet__bubble {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meng-pet__art,
+  .meng-pet__bubble {
+    animation: none;
+  }
+}

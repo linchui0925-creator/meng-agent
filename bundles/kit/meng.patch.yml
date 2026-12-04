@@ -23,7 +23,8 @@
         dir: !!js process.env.MENG_DATA_DIR || '.meng'
         maxBytes: 65536
 
-    # 交付模式只作为界面和指标的轻量提示，不限制模型工具或强制 Todo。
+    # 任务分档只决定初始上下文和工具组；模型可用 tool_catalog 按需展开，
+    # 分档说明本身不写进提示词。
     - id: task-router
       name: '@meng/plugin-task-router'
 
@@ -149,9 +150,11 @@
       name: '@meng/plugin-policy-timeout'
 
     # ── 薄壳: 工具, 只认能力面 ────────────────────────────────
-    # read / write / edit。上限抄 dsh 默认: 2000 行 / 单行 2000 字符 / 51200 字节
+    # read / write / edit。上限: 2000 行 / 单行 2000 字符 / 51200 字节 / 总 16000 字符
     - id: tool-fs
       name: '@meng/plugin-tool-fs'
+      config:
+        readMaxChars: 16000
 
     # glob / grep。上限抄 dsh: glob 100 条, grep 250 命中, 单行 2000 字节
     - id: tool-search

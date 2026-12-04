@@ -13,6 +13,7 @@ export type PluginStatus =
   | 'loading' // apply 执行中
   | 'active' // 就绪
   | 'failed' // 装载失败 (可带原因)
+  | 'shadowed' // 被另一个**已获用户批准**的插件整包顶替, 本次不装载
   | 'disposed' // 已卸载
 
 /**
@@ -47,6 +48,12 @@ export interface NodeRecord {
   client?: ClientFace
   missing?: string[]
   error?: string
+  /** status=shadowed 时: 谁把它顶掉了 */
+  shadowedBy?: string
+  /** status=shadowed 时: 顶替理由 (来自顶替方的 meng.replaces.reason) */
+  reason?: string
+  /** 这一行实际提供的单一所有者资源键 (capability:xxx / tool:xxx / ...)。给冲突检测用 */
+  provides?: string[]
   since: number
 }
 
@@ -93,6 +100,16 @@ export class StatusGraph {
     this.patch(id, { status: 'failed', error })
   }
 
+  /** 被整包顶替: 记录谁顶的、为什么顶, 之后不装载它。 */
+  shadowed(id: string, by: string, reason?: string): void {
+    this.patch(id, { status: 'shadowed', shadowedBy: by, ...(reason ? { reason } : {}) })
+  }
+
+  /** 登记这一行实际提供的资源键。装载后由 loader 写入。 */
+  provides(id: string, keys: string[]): void {
+    this.patch(id, { provides: keys })
+  }
+
   disposed(id: string): void {
     this.patch(id, { status: 'disposed' })
   }
@@ -120,7 +137,9 @@ export class StatusGraph {
   /** 人读: 对齐的表格, 终端里直接看得懂 */
   table(): string {
     const rows = this.snapshot().map((n) => {
-      const tail = n.missing?.length ? `缺 ${n.missing.join(',')}` : n.error ?? ''
+      const tail = n.status === 'shadowed'
+        ? `被 ${n.shadowedBy ?? '?'} 顶替${n.reason ? ` (${n.reason})` : ''}`
+        : n.missing?.length ? `缺 ${n.missing.join(',')}` : n.error ?? ''
       return `${pad(n.id, 18)} ${pad(n.status, 10)} ${tail}`
     })
     return ['ID                 状态        备注', ...rows].join('\n')

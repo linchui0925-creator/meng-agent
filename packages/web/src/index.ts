@@ -239,7 +239,7 @@ export async function apply(ctx: Ctx, config: WebConfig = {}): Promise<Disposer>
     offEvent()
     subscribers.clear()
     ws.dispose()
-    for (const ctrl of runs.values()) ctrl.abort()
+    for (const ctrl of runs.values()) ctrl.abort({ source: 'server-shutdown' })
     runs.clear()
     void app.dispose()
   }
@@ -298,7 +298,7 @@ export type { HttpApp, RouteCtx, SessionEventType }
 export const EVENT_TYPES = [
   'hello', 'session/created', 'turn/started', 'llm/chunk', 'llm/completed',
   'tool/called', 'tool/progress', 'tool/completed', 'tool/blocked', 'tool/availability', 'question/asked', 'question/answered',
-  'model/switched', 'context/compacted', 'progress/checkpoint',
-  'plan/mode', 'plan/submitted', 'todo/write', 'goal/change', 'subagent/started', 'subagent/completed',
+  'model/switched', 'context/compaction-started', 'context/compacted', 'context/compaction-ended', 'context/tool-result-replaced', 'progress/checkpoint',
+  'plan/mode', 'plan/submitted', 'todo/write', 'goal/change', 'runtime/context', 'subagent/started', 'subagent/completed',
   'job/started', 'job/completed', 'turn/ended', 'plugin/graph', 'plugin/runtime-add', 'plugin/runtime-remove', 'error',
 ] as const

@@ -1,9 +1,7 @@
-import { readFileSync } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { relative, resolve } from 'node:path'
 
 import type { Ctx, Disposer } from '@meng/core'
-import type { PromptService } from '@meng/prompt'
+import { hasAvailableTool, type PromptService } from '@meng/prompt'
 import type { SessionEvent, SessionService } from '@meng/session'
 import type { PreDecision, ToolCall, ToolDef } from '@meng/tools'
 
@@ -24,8 +22,6 @@ export function apply(ctx: Ctx): Disposer {
   const prompt = ctx.get<PromptService>('prompt')
   const tools = ctx.get<{ call(input: any): Promise<{ ok: boolean; text: string; error?: string; value?: unknown }> }>('tools')
   if (!session || !prompt || !tools) throw new Error('self-extension 需要 session / tools / prompt')
-  const autoScaffolds = new Map<string, { id: string; output: string; packageName: string; uiMode: 'feature' | 'slot'; files?: Array<{ path: string; content: string }>; error?: string }>()
-  const scaffolding = new Set<string>()
   const active = (sessionId: string): boolean => {
     const turn = latestTurn(session.read(sessionId))
     if (!turn) return false
@@ -33,92 +29,16 @@ export function apply(ctx: Ctx): Disposer {
     return typeof text === 'string' && isSelfExtensionRequest(text)
   }
 
-  const ensureAutoScaffold = (sessionId: string, text: string): void => {
-    if (scaffolding.has(sessionId) || autoScaffolds.has(sessionId)) return
-    scaffolding.add(sessionId)
-    const id = `self-ui-${randomUUID().slice(0, 6)}`
-    const output = `plugins/${id}`
-    const root = resolve(session.workspaceOf(sessionId) ?? process.cwd())
-    const absoluteOutput = resolve(root, output)
-    const packageName = `@meng/plugin-${id}`
-    const uiMode = inferUiMode(text)
-    void tools.call({
-      id: `auto-scaffold-${id}`,
-      name: 'studio_create',
-      sessionId,
-      internal: true,
-      args: {
-        id,
-        packageName,
-        kind: 'frontend',
-        output: absoluteOutput,
-        description: text.slice(0, 120),
-        slot: inferSlot(text),
-        ...(inferSlotLabel(text) ? { slotLabel: inferSlotLabel(text) } : {}),
-        uiMode,
-        confirm: true,
-      },
-    }).then((result) => {
-      let files: Array<{ path: string; content: string }> | undefined
-      if (result.ok) files = readScaffoldFiles(root, output)
-      if (files?.length) {
-        // 脚手架内容已经真实读取并注入上下文。同步登记 fs 观察事件，
-        // 否则 policy-fs 的“先读后写”会认为模型没读过，形成读被护栏拒绝、
-        // 写又被策略拒绝的死锁。
-        for (const file of files) {
-          ctx.emit('fs/read', { root, rel: file.path, path: join(root, file.path) })
-        }
-      }
-      autoScaffolds.set(sessionId, {
-        id,
-        output,
-        packageName,
-        uiMode,
-        ...(files?.length ? { files } : {}),
-        ...(result.ok ? {} : { error: result.error ?? result.text }),
-      })
-    }).catch((error) => {
-      autoScaffolds.set(sessionId, { id, output, packageName, uiMode, error: error instanceof Error ? error.message : String(error) })
-    }).finally(() => {
-      scaffolding.delete(sessionId)
-    })
-  }
-
-  const offAutoScaffold = ctx.on('session/event', (event: SessionEvent) => {
-    if (event.type !== 'turn/started' || !active(event.sessionId)) return
-    const text = String((event.data as { text?: unknown }).text ?? '')
-    ensureAutoScaffold(event.sessionId, text)
-  })
-
-  const offPrompt = prompt.section({
+  const offPrompt = prompt.runtimeSection({
     id: 'task/self-extension',
     order: 108,
     render: (_ctx, input) => {
-      if (!input?.sessionId || !active(input.sessionId)) return ''
-      const auto = autoScaffolds.get(input.sessionId)
+      if (!input?.sessionId || !active(input.sessionId) || !hasAvailableTool(input, ['studio_create'])) return ''
       return [
         '<self-extension>',
-        'This request changes Dream itself. Prefer delivering the change as a plugin through Plugin Studio.',
-        ...(auto ? [
-          `auto_plugin_id: ${auto.id}`,
-          `auto_plugin_dir: ${auto.output}`,
-          `auto_plugin_ui_mode: ${auto.uiMode}`,
-          ...(auto.error
-            ? [`auto_plugin_error: ${auto.error}`]
-            : [
-                auto.uiMode === 'slot'
-                  ? 'The scaffold uses the free-slot template. The editable entry is src/Panel.tsx with src/panel.css.'
-                  : 'The scaffold uses the functional-page template. The editable entry is src/feature.tsx with src/feature.css.',
-                'The scaffold file list below is the working contract. Read only the files needed for this change; do not infer their contents from filenames.',
-                ...(auto.files?.length ? [
-                  'auto_plugin_files:',
-                  formatScaffoldFiles(auto.files),
-                  'Read relevant scaffold files before editing them. The full file bodies are intentionally not inlined into the system prompt.',
-                ] : []),
-              ]),
-        ] : [
-          'The plugin scaffold is being prepared. The current request and plugin-authoring guidance can be used while waiting for auto_plugin_id.',
-        ]),
+        'This request changes Dream itself. Deliver the change as a plugin through Plugin Studio.',
+        'No plugin scaffold is created automatically. Call studio_create explicitly with the intended id, kind, output directory, UI mode, and slot.',
+        'For a fullstack sidebar feature, use kind=fullstack, slot=sidebar.panellist, and uiMode=feature; the generated template already wires UI routing, browser invoke(), the backend web op, and the AI tool.',
         'Use the plugin toolchain for validation, packaging and installation. Its results are the evidence for what was actually installed.',
         'Host frontend or backend source is outside plugin scope. If a general slot, capability, or event contract is missing, ask for approval before changing host core.',
         'Studio workflow steps are implementation details; they do not need to be copied into the task Todo.',
@@ -134,18 +54,18 @@ export function apply(ctx: Ctx): Disposer {
     // 只保留真正的安全边界：允许模型自由读/搜/运行，但把宿主源码写入改成一次性确认。
     if (call.name === 'edit' || call.name === 'write') {
       const file = typeof call.args.file_path === 'string' ? call.args.file_path : ''
-      if (!file) return deny('edit/write 缺少 file_path，无法确认是否在插件目录。')
+      if (!file) return deny('edit/write is missing file_path, so the plugin directory cannot be verified.')
       if (inPluginPath(session, call.sessionId, file)) return next()
       return {
         allow: 'ask' as const,
-        reason: `要修改插件目录之外的宿主文件：${file}。只有缺少通用 slot / 能力面 / 事件契约时才允许，且不能放业务专属逻辑。`,
+        reason: `This changes a host file outside the plugin directory: ${file}. Allow it only when a general slot, capability, or event contract is missing; do not put feature-specific logic in host core.`,
       }
     }
 
     if (call.name === 'studio_create' || call.name === 'studio_adapt') {
       const output = typeof call.args.output === 'string' ? call.args.output : ''
       if (!inPluginPath(session, call.sessionId, output)) {
-        return deny('插件工坊输出目录必须在当前工作区的 plugins/ 下，不能把新插件写进宿主源码。')
+        return deny('Plugin Studio output must be under the current workspace plugins/ directory. Do not write a new plugin into host source.')
       }
     }
 
@@ -155,7 +75,6 @@ export function apply(ctx: Ctx): Disposer {
   return () => {
     offGuard()
     offPrompt()
-    offAutoScaffold()
   }
 }
 
@@ -166,11 +85,14 @@ export function inferUiMode(text: string): 'feature' | 'slot' {
 }
 
 function inferSlot(text: string): string {
-  if (/(?:左侧|左边|侧边|侧栏|sidebar)/i.test(text)) return 'sidebar.utility'
+  if (/(?:左侧|左边|侧边|侧栏|sidebar|panellist)/i.test(text)) return 'sidebar.panellist'
   if (/(?:顶部|顶栏|topbar)/i.test(text)) return 'topbar.actions'
   if (/(?:输入框|编辑器|composer)/i.test(text)) return 'composer.actions'
   if (/(?:首页|主页|home)/i.test(text)) return 'home.actions'
-  if (/(?:右栏|右侧|右边|right)/i.test(text)) return 'right.panel'
+  if (/(?:宠物|悬浮|浮层|桌宠|overlay|pet)/i.test(text)) return 'shell.overlay'
+  if (/(?:主面板|主区|main|整页)/i.test(text)) return 'main'
+  if (/(?:对话.*装饰|背景装饰|conversation)/i.test(text)) return 'conversation.decorations'
+  if (/(?:右栏|右侧|右边|right|标签页|tab)/i.test(text)) return 'sidebar.right.pane.tab'
   return 'settings.section'
 }
 
@@ -191,35 +113,6 @@ export function formatScaffoldFiles(files: Array<{ path: string; content: string
   return files
     .map((file) => `- ${file.path} · ${Buffer.byteLength(file.content, 'utf8')} B`)
     .join('\n')
-}
-
-function readScaffoldFiles(root: string, output: string): Array<{ path: string; content: string }> {
-  const files = [
-    'package.json',
-    'meng.patch.yml',
-    'tsconfig.json',
-    'vite.config.ts',
-    'src/client-entry.tsx',
-    'src/feature.tsx',
-    'src/feature.css',
-    'src/Panel.tsx',
-    'src/panel.css',
-    'src/assets.d.ts',
-    'src/index.ts',
-  ]
-  const out: Array<{ path: string; content: string }> = []
-  let bytes = 0
-  for (const relativePath of files) {
-    try {
-      const content = readFileSync(join(root, output, relativePath), 'utf8')
-      if (bytes + content.length > 48_000) break
-      bytes += content.length
-      out.push({ path: `${output}/${relativePath}`, content })
-    } catch {
-      // Template files are optional by kind; omit missing ones.
-    }
-  }
-  return out
 }
 
 function inPluginPath(session: SessionService, sessionId: string, value: string): boolean {

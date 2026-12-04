@@ -66,5 +66,31 @@ export {
   mountSidebarFeature,
   type MountSidebarFeatureInput,
   type SidebarFeature,
+  type SidebarFeatureInvoke,
   type SidebarFeatureViewProps,
 } from './feature.tsx'
+
+/* ── 插件侧栏三件套 (docs/14) ──
+ *
+ * 宿主内置面板与插件自己的侧栏面板共用这一套外观。
+ * 插件 import 一次就自动符合规范 —— 不必抄 CSS, 也不会长成后台管理页。
+ */
+export {
+  PanelShell,
+  PanelGroup,
+  PanelRow,
+  type PanelShellProps,
+  type PanelGroupProps,
+  type PanelRowProps,
+  type PanelStatus,
+} from './Panel.tsx'
+
+/* ── 动效内核 (P0) ──
+ *
+ * 八个可迁移内核: 悬停状态机 / 呼吸发光 / 帧率封顶 / 告警闪段 / 环形几何 /
+ * CPU 兜底同形 / 共享 GPU 资源池 / 脏值重绘。
+ *
+ * 一条总规矩: 只有 transform 与 opacity 参与逐帧动画。
+ * 详见 src/motion/index.ts。
+ */
+export * from './motion/index.ts'

@@ -121,9 +121,9 @@
 .codeHeader {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  min-height: 24px;
-  padding: 2px var(--meng-specific-space-3);
+  justify-content: space-between;
+  min-height: 27px;
+  padding: 1px 5px 1px var(--meng-specific-space-3);
   border-bottom: 1px solid var(--meng-alias-border-l1);
   background: var(--meng-alias-bg-glass);
 }
